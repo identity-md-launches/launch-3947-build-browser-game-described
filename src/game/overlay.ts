@@ -1,255 +1,288 @@
-// What is drawn over the view on the kit's HUD canvas: a compass strip, a
-// marker for each place the player has to go, the ring that fills while a
-// brazier is being lit, and the dark and red edges of the screen.
+// What the game draws over the view: a strip that shows the whole train (who is where, which lamps
+// burn, where the next beam is) above the line still to run, markers on the places to go, the ring
+// that fills while the player works, and the calls to duck and to brace.
 //
-// The compass and the markers are laid out three ways: for a wide view, for an
-// upright phone and for a phone on its side. On a phone they keep to the room
-// the kit's own heads-up display leaves (see hudroom.ts).
+// Everything is placed from kit.hud.layout(), read on every frame.
 import * as THREE from 'three';
 import type { HudLayout } from '../platform/kit/types';
-import { hudRoom } from './hudroom';
-
-export interface Marker { x: number; y: number; z: number; color: string; urgent?: boolean }
+import { BEAM, BRIDGE, CARS, GUARD, LAMPS, STATION, TRAIN_END, type Beam } from './layout';
+import { RULES, type Sim } from './sim';
 
 export interface OverlayState {
   camera: THREE.PerspectiveCamera;
-  markers: Marker[];
-  playerX: number;
-  playerZ: number;
-  health: number;
-  /** 1 right after a hit, falling to 0. */
+  sim: Sim;
+  beams: Beam[];
+  /** 1 right after a blow, falling to 0. */
   hurt: number;
-  /** Where the lighting ring goes and how full it is, or null. */
-  channel: { x: number; y: number; z: number; progress: number } | null;
   reducedMotion: boolean;
-  time: number;
+  /** Where the player is, for the calls drawn over them. */
+  player: THREE.Vector3;
 }
 
+interface Box { l: number; t: number; r: number; b: number }
+
+const INK = '#f6ecd9';
+const MUTE = '#b9c4d8';
+const PLATE = 'rgba(8, 13, 24, 0.72)';
+const FLAME = '#ffb24a';
+const FIRE = '#ff7a4a';
+const COLD = '#a9b7cf';
+const FACE = 'ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
+const SMALL = `600 12px ${FACE}`;
+const CALL = `800 20px ${FACE}`;
+const NOSE = -10.6;
 const view = new THREE.Vector3();
-const forward = new THREE.Vector3();
-const FONT = '600 12px system-ui, -apple-system, Segoe UI, sans-serif';
-const placed: number[] = [];
 
 export function clearOverlay(canvas: HTMLCanvasElement): void {
   const ctx = canvas.getContext('2d');
   if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
 }
 
-export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, state: OverlayState): void {
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-  const w = canvas.width;
-  const h = canvas.height;
-  ctx.clearRect(0, 0, w, h);
+/** The strip's place: the room right of the objective where there is enough, or a row under it. */
+function stripBox(layout: HudLayout): Box {
+  const { width, inset, free } = layout;
+  const left = (layout.objective ? layout.objective.right : inset.left) + 20;
+  let right = width - inset.right - 20;
+  for (const piece of [layout.pause, layout.counters]) {
+    if (piece && piece.top + piece.bottom < layout.height && piece.left > left) right = Math.min(right, piece.left - 16);
+  }
+  if (layout.shape !== 'upright' && right - left >= 240) {
+    const wide = Math.min(right - left, 430);
+    return { l: right - wide, t: inset.top + 12, r: right, b: inset.top + 64 };
+  }
+  const edge = layout.shape === 'upright' ? 12 : 16;
+  const wide = Math.min(free.right - free.left - edge * 2, 430);
+  return { l: free.left + edge, t: free.top + 8, r: free.left + edge + wide, b: free.top + 60 };
+}
 
-  // Dark corners always; red edges when the casing is failing or was just hit.
-  const corner = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.35, w / 2, h / 2, Math.hypot(w, h) * 0.56);
-  corner.addColorStop(0, 'rgba(0, 0, 0, 0)');
-  corner.addColorStop(1, 'rgba(0, 0, 0, 0.5)');
-  ctx.fillStyle = corner;
-  ctx.fillRect(0, 0, w, h);
-  const low = Math.max(0, 0.55 - state.health) / 0.55;
-  const throb = state.reducedMotion ? 0.8 : 0.7 + 0.3 * Math.sin(state.time * 5);
-  const red = Math.min(0.75, low * 0.4 * throb + (state.reducedMotion ? 0 : state.hurt * 0.5));
-  if (red > 0.01) {
-    const edge = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.3, w / 2, h / 2, Math.hypot(w, h) * 0.55);
-    edge.addColorStop(0, 'rgba(190, 30, 20, 0)');
-    edge.addColorStop(1, `rgba(190, 30, 20, ${red.toFixed(3)})`);
-    ctx.fillStyle = edge;
-    ctx.fillRect(0, 0, w, h);
-  }
-
-  const camera = state.camera;
-  camera.getWorldDirection(forward);
-  const heading = Math.atan2(forward.x, -forward.z);
-
-  // Compass strip. Top centre on a wide view. On an upright phone it goes under the objective and the
-  // pause button; on a phone on its side, into the gap between them, or under the objective if that is too small.
-  const room = hudRoom(layout);
-  const phone = room.shape !== 'wide';
-  let stripWidth = Math.min(360, w * 0.5);
-  let cx = w / 2;
-  let top = 18;
-  // The part of the view the markers may use.
-  let fieldLeft = 0;
-  let fieldRight = w;
-  let fieldTop = 0;
-  let fieldBottom = h;
-  if (phone) {
-    const gap = room.slot.r - room.slot.l;
-    if (room.shape === 'side' && gap >= 150) {
-      stripWidth = Math.min(360, gap);
-      cx = (room.slot.l + room.slot.r) / 2;
-      top = room.slot.t + 10;
-      fieldTop = room.clear.t;
-    } else {
-      stripWidth = Math.min(360, room.clear.r - room.clear.l);
-      cx = (room.clear.l + room.clear.r) / 2;
-      top = room.clear.t + 10;
-      fieldTop = top + 24;
-    }
-    fieldRight = room.shape === 'side' ? room.clear.r : w;
-    fieldBottom = Math.max(fieldTop + 60, room.clear.b);
-  }
-  ctx.font = FONT;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = 'rgba(8, 12, 20, 0.45)';
-  ctx.fillRect(cx - stripWidth / 2, top - 10, stripWidth, 20);
-  const span = Math.PI * 0.6;
-  const onStrip = (bearing: number): number | null => {
-    let rel = bearing - heading;
-    while (rel > Math.PI) rel -= Math.PI * 2;
-    while (rel < -Math.PI) rel += Math.PI * 2;
-    if (Math.abs(rel) > span) return null;
-    return cx + (rel / span) * (stripWidth / 2 - 8);
-  };
-  const letters: Array<[string, number]> = [['N', 0], ['E', Math.PI / 2], ['S', Math.PI], ['W', -Math.PI / 2]];
-  for (const [letter, bearing] of letters) {
-    const x = onStrip(bearing);
-    if (x === null) continue;
-    ctx.fillStyle = letter === 'N' ? 'rgba(255, 230, 190, 0.95)' : 'rgba(210, 220, 240, 0.6)';
-    ctx.fillText(letter, x, top);
-  }
-  for (let tick = 0; tick < 8; tick += 1) {
-    const x = onStrip((tick / 8) * Math.PI * 2 + Math.PI / 8);
-    if (x === null) continue;
-    ctx.fillStyle = 'rgba(210, 220, 240, 0.3)';
-    ctx.fillRect(x - 0.5, top - 4, 1, 8);
-  }
-  ctx.fillStyle = 'rgba(255, 230, 190, 0.9)';
+function plate(ctx: CanvasRenderingContext2D, box: Box): void {
+  ctx.fillStyle = PLATE;
   ctx.beginPath();
-  ctx.moveTo(cx, top + 15);
-  ctx.lineTo(cx - 5, top + 21);
-  ctx.lineTo(cx + 5, top + 21);
+  ctx.roundRect(box.l, box.t, box.r - box.l, box.b - box.t, 8);
+  ctx.fill();
+}
+
+const far = (metres: number): string => (metres >= 1000 ? `${(metres / 1000).toFixed(1)} km` : `${Math.ceil(metres / 10) * 10} m`);
+
+function flameShape(ctx: CanvasRenderingContext2D, x: number, y: number, size: number): void {
+  ctx.beginPath();
+  ctx.moveTo(x, y - size);
+  ctx.quadraticCurveTo(x + size * 0.85, y, x, y + size * 0.55);
+  ctx.quadraticCurveTo(x - size * 0.85, y, x, y - size);
+  ctx.fill();
+}
+
+function drawStrip(ctx: CanvasRenderingContext2D, box: Box, state: OverlayState): void {
+  const { sim } = state;
+  plate(ctx, box);
+  const l = box.l + 12;
+  const r = box.r - 12;
+  const top = box.t + 19;
+  // The engine is on the right, so the strip runs the way the train does.
+  const span = TRAIN_END - NOSE;
+  const at = (z: number): number => r - ((z - NOSE) / span) * (r - l);
+  const bar = (z0: number, z1: number, y: number, h: number) => ctx.fillRect(at(z1), y, at(z0) - at(z1), h);
+  ctx.fillStyle = '#8f9db6';
+  bar(NOSE, -0.5, top + 1, 7);
+  bar(0.6, CARS[0].z0 - 1.2, top - 1, 9);
+  ctx.fillRect(at(-7.6), top - 5, 3, 7);
+  // The fire in the cab, as high as the pressure.
+  ctx.fillStyle = sim.pressure < 0.25 ? FIRE : FLAME;
+  bar(-0.4, 2.6, top + 8 - 9 * sim.pressure, 9 * sim.pressure);
+  for (const car of CARS) {
+    if (car.kind === 'burning' && !sim.wagonOn) continue;
+    ctx.fillStyle = car.kind === 'burning' ? FIRE : '#5d6b86';
+    const low = car.kind === 'timber' ? 3 : car.kind === 'tank' ? 1 : 0;
+    bar(car.z0, car.z1, top - 1 + low, 9 - low);
+  }
+  if (sim.wagonOn) {
+    ctx.fillStyle = '#ffd08a';
+    flameShape(ctx, at((CARS[6].z0 + CARS[6].z1) / 2), top - 3, 6);
+  }
+  LAMPS.forEach((lamp, i) => {
+    const x = at(lamp.z);
+    const flame = sim.lamps[i];
+    if (flame > 0) {
+      // A flame that shrinks as the lamp burns down.
+      ctx.fillStyle = flame < 0.3 ? FIRE : FLAME;
+      flameShape(ctx, x, top - 6, 4 + flame * 4);
+    } else {
+      ctx.strokeStyle = COLD;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(x, top - 8, 3.6, 0, Math.PI * 2);
+      ctx.moveTo(x - 4, top - 4);
+      ctx.lineTo(x + 4, top - 12);
+      ctx.stroke();
+    }
+  });
+  // Beams passing over the train.
+  ctx.fillStyle = '#ff5b45';
+  for (const beam of state.beams) {
+    const z = sim.s - beam.at;
+    if (z > NOSE && z < TRAIN_END) ctx.fillRect(at(z) - 1, top - 11, 2.5, 20);
+  }
+  // The player.
+  const px = at(Math.min(TRAIN_END, sim.z));
+  ctx.fillStyle = INK;
+  ctx.beginPath();
+  ctx.moveTo(px, top + 1);
+  ctx.lineTo(px - 5, top + 13);
+  ctx.lineTo(px + 5, top + 13);
   ctx.closePath();
   ctx.fill();
 
-  // Markers.
-  const margin = phone ? 34 : 46;
-  placed.length = 0;
-  const tanHalf = Math.tan((camera.fov * Math.PI) / 360);
-  if (phone) {
-    // On a narrow view the arrows at the edges also step clear of the markers in view: note where those are first.
-    for (const marker of state.markers) {
-      if (Math.hypot(marker.x - state.playerX, marker.z - state.playerZ) < 6) continue;
-      view.set(marker.x, marker.y, marker.z).applyMatrix4(camera.matrixWorldInverse);
-      if (view.z >= -0.1) continue;
-      const qx = w / 2 + (view.x / (-view.z * tanHalf * camera.aspect)) * (w / 2);
-      const qy = h / 2 - (view.y / (-view.z * tanHalf)) * (h / 2);
-      if (qx > fieldLeft + margin && qx < fieldRight - margin && qy > fieldTop + 12 && qy < fieldBottom - 26) placed.push(qx, qy + 9, 24, 16);
-    }
+  // The line still to run, with the bridge on it.
+  const y = box.b - 11;
+  ctx.font = SMALL;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'right';
+  ctx.fillStyle = sim.wagonOn && sim.toBridge < 900 ? '#ffb199' : INK;
+  ctx.fillText(sim.toBridge > 0 ? `Bridge ${far(sim.toBridge)}` : `Station ${far(sim.toStation)}`, r, y);
+  const end = r - 104;
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.2)';
+  ctx.fillRect(l, y - 1.5, end - l, 3);
+  ctx.fillStyle = INK;
+  ctx.fillRect(l, y - 1.5, (end - l) * Math.min(1, sim.s / STATION), 3);
+  ctx.strokeStyle = sim.wagonOn ? FIRE : MUTE;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(l + (end - l) * (BRIDGE / STATION), y + 4, 5, Math.PI, 0);
+  ctx.stroke();
+}
+
+export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, state: OverlayState): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const { sim, camera } = state;
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  const weak = Math.max(0, 0.45 - sim.grip) / 0.45;
+  const red = Math.min(0.6, weak * 0.35 + (state.reducedMotion ? 0 : state.hurt * 0.4));
+  const corner = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.4, w / 2, h / 2, Math.hypot(w, h) * 0.56);
+  corner.addColorStop(0, 'rgba(4, 7, 14, 0)');
+  corner.addColorStop(1, `rgba(${Math.round(4 + red * 220)}, ${Math.round(7 + red * 20)}, 14, ${(0.42 + red * 0.4).toFixed(3)})`);
+  ctx.fillStyle = corner;
+  ctx.fillRect(0, 0, w, h);
+
+  const strip = stripBox(layout);
+  drawStrip(ctx, strip, state);
+
+  // The room for everything else: the kit's free area, below the strip.
+  const free = layout.free;
+  const field: Box = { l: free.left + 14, t: Math.max(free.top, strip.b) + 10, r: free.right - 14, b: free.bottom - 8 };
+  if (field.b - field.t < 44 || field.r - field.l < 120) return;
+  const taken: Box[] = [];
+  const clear = (box: Box): boolean => box.l >= field.l && box.r <= field.r && box.t >= field.t && box.b <= field.b
+    && taken.every((o) => box.r < o.l || box.l > o.r || box.b < o.t || box.t > o.b);
+
+  // Calls: the thing to do this second.
+  const beam = sim.beamIn < 1.9 && !sim.sheltered && sim.y + RULES.standing > BEAM;
+  const flare = (sim.flareWarn > 0 || sim.flare > 0) && sim.z > GUARD.z1 - 5;
+  const gust = (sim.gustWarn > 0 || sim.gust > 0.15) && !sim.sheltered;
+  let words = '';
+  let color = INK;
+  if (beam) { words = 'Duck: low beam'; color = '#ff9d8c'; }
+  else if (flare) { words = 'Duck: fire'; color = '#ffb27a'; }
+  else if (gust) {
+    // Which way to push depends on which way the player looks along the train.
+    camera.getWorldDirection(view);
+    const right = sim.gustSide * (view.z < 0 ? 1 : -1) > 0;
+    words = right ? 'Gust: hold left' : 'Gust: hold right';
+    color = '#cfe0ff';
   }
-  /** Whether a box that size, centred there, would touch anything already placed. */
-  const taken = (x: number, y: number, halfWide: number, halfTall: number): boolean => {
-    for (let i = 0; i < placed.length; i += 4) if (Math.abs(placed[i] - x) < placed[i + 2] + halfWide && Math.abs(placed[i + 1] - y) < placed[i + 3] + halfTall) return true;
-    return false;
-  };
-  for (const marker of state.markers) {
-    const distance = Math.hypot(marker.x - state.playerX, marker.z - state.playerZ);
-    const bearing = Math.atan2(marker.x - camera.position.x, -(marker.z - camera.position.z));
-    const pip = onStrip(bearing);
-    ctx.fillStyle = marker.color;
-    if (pip !== null) {
-      ctx.beginPath();
-      ctx.arc(pip, top + 6, 3, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    view.set(marker.x, marker.y, marker.z).applyMatrix4(camera.matrixWorldInverse);
-    const depth = -view.z;
-    let sx = 0;
-    let sy = 0;
-    let inside = false;
-    if (depth > 0.1) {
-      sx = w / 2 + (view.x / (depth * tanHalf * camera.aspect)) * (w / 2);
-      sy = h / 2 - (view.y / (depth * tanHalf)) * (h / 2);
-      inside = phone
-        ? sx > fieldLeft + margin && sx < fieldRight - margin && sy > fieldTop + 12 && sy < fieldBottom - 26
-        : sx > margin && sx < w - margin && sy > margin + 30 && sy < h - margin;
-    }
-    if (distance < 6) continue;
-    const pulse = marker.urgent && !state.reducedMotion ? 1 + 0.15 * Math.sin(state.time * 6) : 1;
-    if (inside) {
-      const size = 6 * pulse;
-      ctx.globalAlpha = Math.min(1, 0.35 + distance / 40);
-      ctx.beginPath();
-      ctx.moveTo(sx, sy - size);
-      ctx.lineTo(sx + size, sy);
-      ctx.lineTo(sx, sy + size);
-      ctx.lineTo(sx - size, sy);
-      ctx.closePath();
-      ctx.fill();
-      ctx.fillStyle = 'rgba(240, 236, 226, 0.9)';
-      ctx.fillText(`${Math.round(distance)} m`, sx, sy + size + 11);
-      ctx.globalAlpha = 1;
-    } else {
-      // Off screen: an arrow on the edge, pointing the way.
-      let dx = view.x;
-      let dy = -view.y;
-      // Behind the camera: send the arrow to the bottom edge, on the side to turn towards.
-      if (depth <= 0.1) { dy = Math.abs(dy) + Math.abs(view.z) * 0.5 + 0.001; if (Math.abs(dx) < 0.001) dx = 0.001; }
-      const angle = Math.atan2(dy, dx);
-      const rx = phone ? (fieldRight - fieldLeft) / 2 - margin : w / 2 - margin;
-      const ry = phone ? Math.max(20, (fieldBottom - fieldTop) / 2 - 18) : h / 2 - margin - 10;
-      const scale = 1 / Math.max(Math.abs(Math.cos(angle)) / rx, Math.abs(Math.sin(angle)) / ry);
-      let ex = (phone ? (fieldLeft + fieldRight) / 2 : w / 2) + Math.cos(angle) * scale;
-      // Kept above the meters and counters along the bottom.
-      let ey = phone ? (fieldTop + fieldBottom) / 2 + Math.sin(angle) * scale : Math.min(h - 124, h / 2 + 10 + Math.sin(angle) * scale);
-      // On a tablet, where the kit shows its action buttons on a wide view: not under them.
-      if (!phone && room.touch && ex > room.buttons.l - 30 && ey > room.buttons.t - 24 && ey < room.buttons.b + 24) ex = room.buttons.l - 30;
-      const words = `${Math.round(distance)} m`;
-      const wordsX = ex - Math.cos(angle) * 26;
-      const wordsDown = -Math.sin(angle) * 20;
-      let worded = true;
-      if (phone) {
-        // On a narrow view an arrow and its distance take the nearest free row on their edge, instead of sitting on
-        // another arrow or on a marker in view. With no row free the arrow goes without its distance.
-        const half = ctx.measureText(words).width / 2 + 3;
-        worded = false;
-        for (let step = 0; step < 28 && !worded; step += 1) {
-          for (const sign of step === 0 ? [1] : [1, -1]) {
-            const y = ey + sign * step * 8;
-            if (y < fieldTop + 10 || y > fieldBottom - 10) continue;
-            if (taken(ex, y, 13, 10) || taken(wordsX, y + wordsDown, half, 9)) continue;
-            ey = y;
-            worded = true;
-            break;
-          }
-        }
-        if (worded) placed.push(ex, ey, 13, 10, wordsX, ey + wordsDown, half, 9);
-      }
-      ctx.save();
-      ctx.translate(ex, ey);
-      ctx.rotate(angle);
-      ctx.beginPath();
-      ctx.moveTo(11 * pulse, 0);
-      ctx.lineTo(-6, -7 * pulse);
-      ctx.lineTo(-2, 0);
-      ctx.lineTo(-6, 7 * pulse);
-      ctx.closePath();
-      ctx.fill();
-      ctx.restore();
-      ctx.fillStyle = 'rgba(240, 236, 226, 0.85)';
-      if (worded) ctx.fillText(words, wordsX, ey + wordsDown);
-    }
+  if (words) {
+    ctx.font = CALL;
+    const wide = ctx.measureText(words).width + 28;
+    // Over the player's head where there is room, held inside the free area.
+    view.set(state.player.x, state.player.y + 2.5, state.player.z).project(camera);
+    const cx = Math.max(field.l + wide / 2, Math.min(field.r - wide / 2, w / 2 + (view.z < 1 ? view.x : 0) * (w / 2)));
+    const cy = Math.max(field.t + 20, Math.min(field.t + 20 + (field.b - field.t) * 0.3, h / 2 - view.y * (h / 2)));
+    const box = { l: cx - wide / 2, t: cy - 18, r: cx + wide / 2, b: cy + 18 };
+    plate(ctx, box);
+    ctx.fillStyle = color;
+    if (beam && !sim.ducked) ctx.fillRect(box.l + 8, box.b - 5, (wide - 16) * Math.max(0, 1 - sim.beamIn / 1.9), 2.5);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(words, cx, cy);
+    taken.push({ l: box.l - 6, t: box.t - 6, r: box.r + 6, b: box.b + 6 });
   }
 
-  // The ring that fills while lighting.
-  if (state.channel) {
-    view.set(state.channel.x, state.channel.y, state.channel.z).applyMatrix4(camera.matrixWorldInverse);
+  // Markers on the places to go.
+  const markers: Array<{ x: number; y: number; z: number; color: string; name: string }> = [];
+  // Only the nearest lamp that needs a hand: the strip above shows the rest.
+  const nearest = LAMPS.map((lamp, i) => ({ i, away: Math.abs(lamp.z - sim.z) + (sim.lamps[i] <= 0 ? 0 : 200) })).filter(({ i }) => sim.lamps[i] < 0.3).sort((a, b) => a.away - b.away);
+  nearest.slice(0, 1).forEach(({ i }) => {
+    const lamp = LAMPS[i];
+    if (sim.lamps[i] <= 0) markers.push({ x: lamp.x, y: lamp.y + 1.75, z: lamp.z, color: FLAME, name: 'Lamp' });
+    else markers.push({ x: lamp.x, y: lamp.y + 1.75, z: lamp.z, color: FIRE, name: 'Lamp low' });
+  });
+  if (sim.wagonOn) markers.push({ x: -0.55, y: 5.7, z: GUARD.z1 - 0.3, color: FIRE, name: 'Coupling' });
+  if (sim.pressure < 0.4) markers.push({ x: 0, y: 4.2, z: 2.2, color: sim.pressure < 0.25 ? FIRE : INK, name: 'Coal' });
+  ctx.font = SMALL;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const tan = Math.tan((camera.fov * Math.PI) / 360);
+  const spots = markers.map((marker) => {
+    view.set(marker.x, marker.y, marker.z).applyMatrix4(camera.matrixWorldInverse);
     const depth = -view.z;
-    if (depth > 0.1) {
-      const sx = w / 2 + (view.x / (depth * tanHalf * camera.aspect)) * (w / 2);
-      const sy = h / 2 - (view.y / (depth * tanHalf)) * (h / 2);
-      ctx.lineWidth = 5;
+    const reach = Math.max(0.1, depth) * tan;
+    return { marker, depth, sx: w / 2 + (view.x / (reach * camera.aspect)) * (w / 2), sy: h / 2 - (view.y / reach) * (h / 2), right: view.x > 0, away: Math.abs(marker.z - sim.z) };
+  }).sort((a, b) => a.away - b.away);
+  for (const { marker, depth, sx, sy, right, away } of spots) {
+    if (away < 3.2) continue;
+    const label = `${marker.name} ${Math.round(away)} m`;
+    const half = ctx.measureText(label).width / 2 + 8;
+    let x = Math.max(field.l + half, Math.min(field.r - half, sx));
+    let y = Math.max(field.t + 10, Math.min(field.b - 26, sy));
+    const behind = depth < 0.5;
+    if (behind) {
+      x = right ? field.r - half : field.l + half;
+      y = field.t + (field.b - field.t) * 0.62;
+    }
+    // The nearest free row, up or down from where it belongs.
+    let found: Box | null = null;
+    for (let step = 0; step < 16 && !found; step += 1) {
+      for (const sign of step === 0 ? [1] : [-1, 1]) {
+        const cy = y + sign * step * 12;
+        const box = { l: x - half, t: cy - 9, r: x + half, b: cy + 25 };
+        if (clear(box)) { found = box; y = cy; break; }
+      }
+    }
+    if (!found) continue;
+    taken.push(found);
+    ctx.fillStyle = marker.color;
+    ctx.beginPath();
+    if (behind) {
+      const s = right ? 1 : -1;
+      ctx.moveTo(x + 9 * s, y); ctx.lineTo(x - 5 * s, y - 7); ctx.lineTo(x - 5 * s, y + 7);
+    } else {
+      ctx.moveTo(x, y + 7); ctx.lineTo(x - 7, y - 5); ctx.lineTo(x + 7, y - 5);
+    }
+    ctx.closePath();
+    ctx.fill();
+    plate(ctx, { l: x - half, t: y + 9, r: x + half, b: y + 25 });
+    ctx.fillStyle = INK;
+    ctx.fillText(label, x, y + 17.5);
+  }
+
+  // The ring that fills while the player works.
+  if ((sim.work.kind === 'lamp' || sim.work.kind === 'lever') && sim.effort > 0) {
+    const lamp = sim.work.kind === 'lamp' ? LAMPS[sim.work.lamp] : null;
+    view.set(lamp ? lamp.x : -0.5, 5.75, lamp ? lamp.z : GUARD.z1 - 0.4).project(camera);
+    if (view.z < 1) {
+      const x = Math.max(field.l + 24, Math.min(field.r - 24, w / 2 + view.x * (w / 2)));
+      const y = Math.max(field.t + 24, Math.min(field.b - 24, h / 2 - view.y * (h / 2)));
+      ctx.lineWidth = 6;
       ctx.lineCap = 'round';
-      ctx.strokeStyle = 'rgba(10, 14, 22, 0.6)';
+      ctx.strokeStyle = 'rgba(8, 13, 24, 0.8)';
       ctx.beginPath();
-      ctx.arc(sx, sy, 20, 0, Math.PI * 2);
+      ctx.arc(x, y, 19, 0, Math.PI * 2);
       ctx.stroke();
-      ctx.strokeStyle = 'rgba(255, 190, 110, 0.95)';
+      ctx.strokeStyle = FLAME;
       ctx.beginPath();
-      ctx.arc(sx, sy, 20, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, state.channel.progress));
+      ctx.arc(x, y, 19, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, sim.effort));
       ctx.stroke();
     }
   }

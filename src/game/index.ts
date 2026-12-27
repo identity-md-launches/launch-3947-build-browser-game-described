@@ -1,16 +1,8 @@
-// Lamplight: the template's sample game, and the bar a Toki game is held to.
+// Emberline. A night train on a frozen plateau: keep the boiler up, relight the three signal lamps
+// along the roofs, cut the burning wagon loose before the bridge, and reach the far station.
 //
-// A small lamplighter robot rolls through a walled garden at night. Light the
-// six braziers, ring the bell at the centre and hold out while it tolls, then
-// drive off the Hollow that guards the north gate and leave. Shades and
-// stalkers hunt the light the whole way.
-//
-// This file is the rules of the run. The garden is in world.ts, the robot in
-// robot.ts, the hunters in wisps.ts, sound in audio.ts, textures in textures.ts.
-//
-// Like every game at launch it has no items: src/game/items.json is an empty
-// list, nothing here asks kit.owns, and there is no resume() and no preview.
-// examples/items shows the same game after an items update.
+// The rules are in sim.ts and the shape of the train and the line in layout.ts. This file joins them
+// to the kit: input to the rules, and what the rules report to the models, the sound and the read-outs.
 import * as THREE from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -18,291 +10,272 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import type { Game, GameDefinition, InputState, Kit, RunOptions } from '../platform/kit/types';
 import { createSound } from './audio';
-import { clearOverlay, drawOverlay, type Marker } from './overlay';
+import { Effects } from './effects';
+import { buildEngineer } from './engineer';
+import { GUARD, LAMPS, WAGON } from './layout';
+import { makeMaterials, nightEnvironment } from './materials';
+import { clamp, turnTo } from './noise';
+import { clearOverlay, drawOverlay } from './overlay';
 import { Particles } from './particles';
-import { buildRobot, reflections } from './robot';
-import { Wisps, type WispEvents } from './wisps';
-import { glowTexture } from './textures';
-import { buildWorld, HALF, START } from './world';
+import { RULES, Sim, type Ending, type Intent, type SimEvent } from './sim';
+import { buildSky, FOG_COLOR, MOON } from './sky';
+import { buildTerrain } from './terrain';
+import { buildTrain } from './train';
 
-type Stage = 'kindle' | 'bell' | 'toll' | 'hollow' | 'leave' | 'endless';
+const FOG = 0.0052;
+const CAMERA_DISTANCE = 6.4;
 
-const RADIUS = 0.45;
-const SPEED = 5;
-const DASH_SPEED = 17;
-const DASH_TIME = 0.2;
-const DASH_RECHARGE = 3.2;
-const PULSE_COST = 0.5;
-const PULSE_RATE = 0.15;
-const LIGHT_SECONDS = 2;
-const BELL_SECONDS = 2;
-const TOLLS = 6;
-const TOLL_GAP = 7;
-const BURN_SECONDS = 55;
-
-const WHITE = new THREE.Color(0xffffff);
+const ENDINGS: Record<Ending, { title: string; reason: string }> = {
+  arrived: { title: 'The line is lit', reason: 'Three lamps burning, the fire left behind, and everyone aboard is safe at Far Harrow.' },
+  dark: { title: 'They never saw you', reason: 'The train came into Far Harrow with a lamp out. All three must burn at the platform.' },
+  fell: { title: 'Lost to the snow', reason: 'You fell from the train. Jump the gaps, and duck to hold on in a gust.' },
+  grip: { title: 'You could not hold on', reason: 'One blow too many. Warm your hands in the cab to get your grip back.' },
+  pressure: { title: 'The boiler went cold', reason: 'The pressure fell to nothing and the train stopped on the plateau. Go back and shovel sooner.' },
+  bridge: { title: 'The bridge is burning', reason: 'The wagon was still coupled at the bridge. Pull the coupling at the tail in time.' },
+};
 
 function setup(kit: Kit): Game {
   const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(55, 16 / 9, 0.1, 700);
-  kit.renderer.toneMappingExposure = 1.05;
-  // One environment for the whole scene: stone, iron and bronze reflect the same night sky the robot does.
-  // Kept low, so the moon and the fires still do the lighting.
-  scene.environment = reflections(kit);
-  scene.environmentIntensity = 0.3;
+  const camera = new THREE.PerspectiveCamera(58, 16 / 9, 0.1, 1600);
+  kit.renderer.toneMappingExposure = 1.25;
+  scene.background = FOG_COLOR;
+  scene.fog = new THREE.FogExp2(FOG_COLOR.getHex(), FOG);
+  scene.environment = nightEnvironment(kit);
+  scene.environmentIntensity = 0.7;
 
-  const world = buildWorld(kit, scene);
-  const particles = new Particles(kit.quality === 'low' ? 700 : 1800);
-  scene.add(particles.points);
-  const wisps = new Wisps(scene, particles, world.hollowLight, 44);
+  const materials = makeMaterials(kit);
+  const terrain = buildTerrain(kit, materials);
+  const train = buildTrain(kit, materials);
+  const sky = buildSky(kit);
+  const engineer = buildEngineer(materials);
+  const glow = new Particles(kit.quality === 'low' ? 700 : 2200, 'glow');
+  const smoke = new Particles(kit.quality === 'low' ? 260 : 800, 'smoke');
+  const effects = new Effects(glow, smoke, kit.quality === 'low' ? 0.45 : 1);
+  scene.add(terrain.group, train.group, sky.group, engineer.group, glow.points, smoke.points);
+
+  scene.add(new THREE.HemisphereLight(0x6f8fc4, 0x2a3448, 0.6));
+  const moon = new THREE.DirectionalLight(0xa9c4ff, 1.65);
+  moon.castShadow = true;
+  const shadowSize = kit.quality === 'high' ? 2048 : 1024;
+  moon.shadow.mapSize.set(shadowSize, shadowSize);
+  moon.shadow.camera.left = -26;
+  moon.shadow.camera.right = 26;
+  moon.shadow.camera.top = 26;
+  moon.shadow.camera.bottom = -26;
+  moon.shadow.camera.near = 1;
+  moon.shadow.camera.far = 110;
+  moon.shadow.bias = -0.0006;
+  moon.shadow.normalBias = 0.05;
+  scene.add(moon, moon.target);
+  const lanternLight = new THREE.PointLight(0xffa552, 6, 9, 1.6);
+  scene.add(lanternLight);
   const sound = createSound(kit);
-  const total = world.braziers.length;
 
-  const robot = buildRobot(kit);
-  scene.add(robot.group);
-  world.lanternLight.color.copy(robot.flameColor).lerp(WHITE, 0.4);
-
-  // The pulse: a ring of light that runs out along the ground.
-  const ringMaterial = new THREE.MeshBasicMaterial({ color: 0xffc27a, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
-  const ring = new THREE.Mesh(new THREE.RingGeometry(0.93, 1, 96).rotateX(-Math.PI / 2), ringMaterial);
-  ring.position.y = 0.1;
-  ring.visible = false;
-  scene.add(ring);
-  const waveMaterial = new THREE.MeshBasicMaterial({ map: glowTexture(kit), color: 0xffc27a, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
-  const wave = new THREE.Mesh(new THREE.CircleGeometry(1, 48).rotateX(-Math.PI / 2), waveMaterial);
-  wave.visible = false;
-  scene.add(wave);
-  let ringAge = 1;
-  let ringReach = 6;
-
-  // ---- the run -------------------------------------------------------------
-  const player = new THREE.Vector3(START.x, 0, START.z);
-  const velocity = new THREE.Vector3();
-  const dashDirection = new THREE.Vector3();
-  const focus = new THREE.Vector3(START.x, 1.5, START.z);
-  const lanternAt = new THREE.Vector3();
-  const scratch = new THREE.Vector3();
-  const viewSize = new THREE.Vector2();
-  let facing = Math.PI;
-  let camYaw = 0;
-  let camPitch = 0.26;
-  let shake = 0;
-
-  let stage: Stage = 'kindle';
-  let endless = false;
-  let pace = 1;
-  let damage = 0.25;
-  let time = 0;
+  // ---- the run ---------------------------------------------------------------
+  let runs = 0;
+  let sim = new Sim(1, false);
   let clock = 0;
-  let score = 0;
-  let progress = 0;
-  let health = 1;
-  let invulnerable = 0;
-  let hurtFlash = 0;
-  let energy = 1;
-  let flash = 0;
-  const maxDash = 2;
-  let dashCharges = 2;
-  let dashTimer = 0;
-  let dashRefill = 0;
-  const pulseRange = 6;
-  let lit = 0;
-  let channel = 0;
-  let channelTarget = -2; // -2 nothing, -1 the bell, 0 and up a brazier
-  let promptFor = -2;
-  let spawnIn = 5;
-  let tollsDone = 0;
-  let tollIn = 0;
-  let hollowWounds = 0;
-  let over = false;
+  let camYaw = 0;
+  let camPitch = 0.27;
+  let lookIdle = 0;
+  let shake = 0;
+  let hurt = 0;
+  let stoked = 0;
+  let footfall = 0;
+  let prompted = '';
   let started = false;
-  let lastSpeed = 0;
-  let lanternDim = 1;
-  const burn: number[] = world.braziers.map(() => 0);
-
-  const useWord = (input: InputState): string => (input.device === 'touch' ? 'Hold Light' : input.device === 'gamepad' ? 'Hold X' : 'Hold E');
-  const bestSlot = (): string => (endless ? 'bestEndless' : pace > 1 ? 'bestHard' : 'best');
-
-  const events: WispEvents = {
-    hurt(amount, fromX, fromZ) {
-      if (over || invulnerable > 0) return false;
-      health = Math.max(0, health - amount);
-      invulnerable = 1.2;
-      hurtFlash = 1;
-      channel = 0;
-      const d = Math.hypot(player.x - fromX, player.z - fromZ) || 1;
-      velocity.x += ((player.x - fromX) / d) * 7;
-      velocity.z += ((player.z - fromZ) / d) * 7;
-      if (!kit.reducedMotion) shake = Math.max(shake, 0.35);
-      particles.burst(player.x, 1, player.z, 14, 4, 0.5, 0.35, 2, 0.5, 0.3);
-      return true;
-    },
-    sound(name) { sound.play(name); },
-    shake(amount) { if (!kit.reducedMotion) shake = Math.max(shake, amount); },
-    summon(x, z) {
-      for (let i = 0; i < 2; i += 1) wisps.spawn('shade', x + (Math.random() - 0.5) * 6, z + (Math.random() - 0.5) * 6);
-    },
-    hollowFell() {
-      stage = 'leave';
-      score += Math.round(600 * pace);
-      world.setGate(true);
-      sound.play('gate');
-      sound.play('ignite');
-      kit.hud.say('The Hollow is gone and the gate is opening. Leave the garden.', 6);
-    },
-  };
-
-  const pulseAt = (x: number, z: number, reach: number) => {
-    ring.position.set(x, 0.1, z);
-    ring.visible = true;
-    wave.position.set(x, 0.14, z);
-    wave.visible = true;
-    ringAge = 0;
-    ringReach = reach;
-    particles.burst(x, 1.1, z, 40, reach * 1.6, 0.6, 0.4, robot.flameColor.r * 2, robot.flameColor.g * 2, robot.flameColor.b * 2, 0.5);
-    const hit = wisps.pulse(x, z, reach, events);
-    score += Math.round((hit.shades * 25 + hit.stalkers * 60 + (hit.hollow ? 100 : 0)) * pace);
-    energy = Math.min(1, energy + (hit.shades + hit.stalkers) * 0.06);
-    if (hit.hollow) hollowWounds += 1;
-  };
-
-  const light = (index: number) => {
-    const b = world.braziers[index];
-    b.lit = true;
-    burn[index] = BURN_SECONDS;
-    lit = world.braziers.filter((x) => x.lit).length;
-    health = Math.min(1, health + damage);
-    energy = 1;
-    dashCharges = maxDash;
-    score += Math.round(150 * pace);
-    sound.play('ignite');
-    particles.burst(b.x, 2.2, b.z, 80, 7, 1.6, 0.2, 2.4, 1.1, 0.3, 2.5);
-    wisps.clearNear(b.x, b.z, 9);
-    if (!kit.reducedMotion) flash = Math.max(flash, 0.6);
-    if (endless) { kit.hud.say('Burning again. It will not last.', 3); return; }
-    const left = total - lit;
-    if (left === 0) {
-      stage = 'bell';
-      kit.hud.say('All six burn. Now ring the bell at the centre of the garden.', 6);
-    } else if (lit === 2) {
-      kit.hud.say(`Brazier lit. ${left} to go. Something faster is circling now.`, 5);
-    } else {
-      kit.hud.say(`Brazier lit. ${left} to go.`, 3.5);
-    }
-  };
-
-  const spawn = () => {
-    let interval = 9;
-    let most = 3;
-    let stalkers = 0;
-    if (stage === 'kindle') {
-      interval = 9 - (lit / total) * 5.5;
-      most = 2 + lit;
-      stalkers = lit >= 2 ? 0.2 + lit * 0.08 : 0;
-    } else if (stage === 'bell') { interval = 4; most = 8; stalkers = 0.4; }
-    else if (stage === 'toll') { interval = 1.7; most = 12; stalkers = 0.3; }
-    else if (stage === 'hollow') { interval = 6; most = 5; stalkers = 0.35; }
-    else if (stage === 'endless') { interval = Math.max(1.6, 8 - time / 40); most = Math.min(14, 3 + time / 25); stalkers = Math.min(0.5, time / 200); }
-    else return;
-    spawnIn = interval / pace;
-    if (wisps.alive >= most) return;
-    for (let attempt = 0; attempt < 6; attempt += 1) {
-      const a = Math.random() * Math.PI * 2;
-      const r = 22 + Math.random() * 6;
-      const x = Math.max(-HALF + 2, Math.min(HALF - 2, player.x + Math.cos(a) * r));
-      const z = Math.max(-HALF + 2, Math.min(HALF - 2, player.z + Math.sin(a) * r));
-      if (Math.hypot(x - player.x, z - player.z) < 14) continue;
-      wisps.spawn(Math.random() < stalkers ? 'stalker' : 'shade', x, z);
-      return;
-    }
-  };
+  let done = false;
+  let titleTurn = 0;
+  const focus = new THREE.Vector3(0, 2.9, 2.7);
+  const wanted = new THREE.Vector3();
+  const lanternAt = new THREE.Vector3();
+  const player = new THREE.Vector3();
+  const size = new THREE.Vector2();
 
   const placeCamera = (dt: number, snap: boolean) => {
-    scratch.set(player.x, 1.5, player.z);
-    if (snap) focus.copy(scratch); else focus.lerp(scratch, 1 - Math.exp(-dt * 10));
-    const distance = 7.2;
+    // A fallen player drops away from a camera that stays with the train.
+    if (sim.falling) wanted.copy(focus); else wanted.set(sim.x * 0.8, sim.y + (sim.ducked ? 1 : 1.35), sim.z);
+    if (snap) focus.copy(wanted);
+    else {
+      focus.x += (wanted.x - focus.x) * (1 - Math.exp(-dt * 12));
+      focus.z += (wanted.z - focus.z) * (1 - Math.exp(-dt * 16));
+      focus.y += (wanted.y - focus.y) * (1 - Math.exp(-dt * (sim.grounded ? 9 : 5)));
+    }
+    // On an upright phone the view is narrow: stand further back.
+    const distance = CAMERA_DISTANCE * (camera.aspect < 0.8 ? 1.25 : 1);
     const flat = Math.cos(camPitch) * distance;
     camera.position.set(focus.x + Math.sin(camYaw) * flat, focus.y + Math.sin(camPitch) * distance, focus.z + Math.cos(camYaw) * flat);
-    const edge = HALF - 0.9;
-    camera.position.x = Math.max(-edge, Math.min(edge, camera.position.x));
-    camera.position.z = Math.min(edge, camera.position.z);
-    if (Math.abs(camera.position.x) > 3.2 || world.gateOpen < 0.5) camera.position.z = Math.max(-edge, camera.position.z);
+    // Never through a roof.
+    const low = Math.abs(camera.position.x) < 1.9 ? 4.75 : 1.2;
+    if (camera.position.y < low && !(sim.inCab && Math.abs(turnTo(0, camYaw)) < 1.2)) camera.position.y = low;
     if (shake > 0.001) {
       camera.position.x += (Math.random() - 0.5) * shake;
       camera.position.y += (Math.random() - 0.5) * shake;
-      shake *= Math.max(0, 1 - dt * 7);
+      shake *= Math.max(0, 1 - dt * 6);
     }
-    camera.lookAt(focus.x, focus.y + 1.0, focus.z);
+    // Upright, the lower half belongs to the touch buttons: hold the player above them.
+    camera.lookAt(focus.x, focus.y + (camera.aspect < 0.8 ? -0.75 : 0.55), focus.z);
+    camera.updateMatrixWorld();
   };
 
-  const ambient = (dt: number) => {
-    world.braziers.forEach((b) => {
-      if (Math.hypot(b.x - camera.position.x, b.z - camera.position.z) > 60) return;
-      const rate = b.glow > 0.3 ? 16 : 0.7;
-      if (Math.random() < dt * rate) {
-        particles.emit({
-          x: b.x + (Math.random() - 0.5) * 0.8, y: 1.9, z: b.z + (Math.random() - 0.5) * 0.8,
-          vx: (Math.random() - 0.5) * 0.8, vy: 1 + Math.random() * 1.6, vz: (Math.random() - 0.5) * 0.8,
-          life: 1.4 + Math.random() * 1.6, size: 0.09 + Math.random() * 0.05, r: 2.4, g: 0.9 + Math.random() * 0.5, b: 0.2, lift: 0.8, drag: 0.3,
-        });
+  const kick = (amount: number) => { if (!kit.reducedMotion) shake = Math.max(shake, amount); };
+
+  /** Shows and sounds one thing the rules report. */
+  const show = (event: SimEvent) => {
+    const { x, y, z } = sim;
+    switch (event.type) {
+      case 'lit': {
+        const lamp = LAMPS[event.lamp];
+        const left = LAMPS.length - sim.lit;
+        sound.play('lit');
+        effects.lampLit(lamp.x, lamp.y, lamp.z);
+        kit.hud.say(left > 0 ? `Lamp lit. ${left} still dark.` : sim.wagonOn ? 'All three lamps burn. Now the wagon.' : 'All three lamps burn. Keep them lit.', 3.5);
+        break;
       }
-    });
-    if (Math.random() < dt * 9) {
-      const a = Math.random() * Math.PI * 2;
-      const r = 2 + Math.random() * 12;
-      particles.emit({ x: player.x + Math.cos(a) * r, y: 0.3 + Math.random() * 3, z: player.z + Math.sin(a) * r, vx: 0.3, vy: 0.05, vz: 0.1, life: 4, size: 0.09, r: 0.3, g: 0.36, b: 0.5 });
-    }
-    if (Math.random() < dt * 5) {
-      particles.emit({
-        x: lanternAt.x + (Math.random() - 0.5) * 0.2, y: lanternAt.y, z: lanternAt.z + (Math.random() - 0.5) * 0.2,
-        vx: 0, vy: 0.5, vz: 0, life: 1.2, size: 0.1, r: robot.flameColor.r * 1.6, g: robot.flameColor.g * 1.6, b: robot.flameColor.b * 1.6, lift: 0.4,
-      });
+      case 'blown': {
+        const lamp = LAMPS[event.lamp];
+        sound.play('blown');
+        effects.lampOut(lamp.x, lamp.y, lamp.z);
+        kit.hud.say('The wind has put a lamp out.', 3.5);
+        break;
+      }
+      case 'fed': sound.play('fed'); stoked = 1; effects.stoke(); break;
+      case 'valve':
+        sound.play('valve');
+        effects.valve();
+        kit.hud.say('Full pressure. The boiler will hold for a while.', 3);
+        break;
+      case 'land': sound.play('land'); effects.landing(x, y, z); break;
+      case 'mantle': sound.play('mantle'); kick(0.05); break;
+      case 'caught': sound.play('mantle'); hurt = 0.6; kick(0.2); kit.hud.say('You caught the edge. Your grip will not take many of those.', 3); break;
+      case 'gust': sound.play('gust'); kick(0.08); break;
+      case 'dodged': sound.play('dodged'); kick(0.05); break;
+      case 'beamhit':
+        sound.play('beamhit');
+        hurt = 1;
+        kick(0.45);
+        effects.struck(x, y, z);
+        kit.hud.say('Struck by a beam. Duck when the bell sounds.', 3);
+        break;
+      case 'flarewarn': if (z > GUARD.z0) sound.play('flarewarn'); break;
+      case 'flare': if (z > GUARD.z0 - 14) { sound.play('flare'); kick(0.07); } break;
+      case 'burnt':
+        sound.play('burnt');
+        hurt = 1;
+        kick(0.3);
+        effects.scorched(x, y, z);
+        kit.hud.say('The fire caught you. Duck when it roars.', 3);
+        break;
+      case 'uncoupled':
+        sound.play('uncoupled');
+        kick(0.3);
+        effects.cutLoose();
+        kit.hud.say(sim.lit === 3 ? 'The wagon is away. Hold the lamps to Far Harrow.' : 'The wagon is away. Now the lamps.', 4);
+        break;
+      case 'whistle':
+        sound.play('whistle');
+        if (sim.wagonOn) kit.hud.say('The bridge is close. Pull the coupling at the tail.', 4.5);
+        break;
+      case 'bridge': kit.hud.say('Over the gorge. The girders are low.', 3); break;
+      case 'station':
+        sound.play('whistle');
+        kit.hud.say(sim.lit === 3 ? 'Far Harrow ahead. Three lamps burning.' : 'Far Harrow ahead, and a lamp is out.', 4.5);
+        break;
+      case 'noshovel': sound.play('noshovel'); kit.hud.say('The coal is in the cab, behind the engine.', 2.2); break;
+      default: sound.play(event.type);
     }
   };
 
-  /** Everything that moves whether or not a run is being played. */
-  const animate = (dt: number, speed: number, channeling: boolean) => {
+  /** Everything that is drawn, from the state the rules are in. */
+  const animate = (dt: number, playing: boolean) => {
     clock += dt;
-    robot.group.position.set(player.x, 0, player.z);
-    robot.group.rotation.y = facing;
-    robot.update(dt, { time: clock, speed, surge: ((speed - lastSpeed) / Math.max(dt, 0.001)) * 0.05, dashing: dashTimer > 0, channeling, hurt: hurtFlash });
-    lastSpeed = speed;
-    robot.group.updateMatrixWorld(true);
-    robot.lantern.getWorldPosition(lanternAt);
-    // The light sits a little ahead of the lantern, clear of the crook, so nothing next to it burns out white.
-    world.lanternLight.position.set(lanternAt.x + Math.sin(facing) * 0.4, lanternAt.y + 0.12, lanternAt.z + Math.cos(facing) * 0.4);
-    flash = Math.max(0, flash - dt * 2.4);
-    const flicker = 0.92 + Math.sin(clock * 13) * 0.04 + Math.sin(clock * 29) * 0.04;
-    // The lantern gutters when the robot has fallen.
-    const fallen = over && health <= 0;
-    lanternDim += ((fallen ? 0.12 : 1) - lanternDim) * Math.min(1, dt * 3);
-    world.lanternLight.intensity = (58 + flash * 220) * flicker * lanternDim;
-    robot.group.visible = !(invulnerable > 0 && !over && !kit.reducedMotion && Math.floor(clock * 14) % 2 === 0 && dashTimer <= 0);
-    if (ringAge < 1) {
-      ringAge = Math.min(1, ringAge + dt * 2.6);
-      const eased = 1 - Math.pow(1 - ringAge, 3);
-      ring.scale.setScalar(0.4 + eased * (ringReach - 0.4));
-      ringMaterial.opacity = (1 - ringAge) * 0.9;
-      wave.scale.setScalar(0.6 + eased * ringReach * 1.25);
-      waveMaterial.opacity = (1 - ringAge) * (kit.reducedMotion ? 0.15 : 0.3);
-      if (ringAge >= 1) { ring.visible = false; wave.visible = false; }
+    hurt = Math.max(0, hurt - dt * 2.2);
+    stoked = Math.max(0, stoked - dt * 2);
+    player.set(sim.x, sim.y, sim.z);
+    engineer.group.position.copy(player);
+    engineer.group.rotation.y = sim.facing;
+    const pace = playing ? Math.min(1, Math.hypot(sim.vx, sim.vz) / RULES.runSpeed) : 0;
+    engineer.update(dt, {
+      time: clock, speed: pace, grounded: sim.grounded, climb: sim.vy, ducked: sim.ducked, falling: sim.falling, stunned: sim.stun > 0.1,
+      working: sim.working && sim.work.kind === 'lamp' ? 'lamp' : sim.working && sim.work.kind === 'lever' ? 'lever' : 'none',
+      swing: sim.swing > 0 ? 1 - sim.swing / RULES.swingTime : 0, inCab: sim.inCab && pace < 0.45,
+      gust: sim.sheltered ? 0 : sim.gust * sim.gustSide, facing: sim.facing,
+    });
+    engineer.group.updateMatrixWorld(true);
+    engineer.lantern.getWorldPosition(lanternAt);
+    lanternLight.position.set(lanternAt.x + Math.sin(sim.facing) * 0.5, lanternAt.y + 0.6, lanternAt.z + Math.cos(sim.facing) * 0.5);
+    lanternLight.intensity = 6 * (0.93 + Math.sin(clock * 15) * 0.07);
+    if (sim.grounded && !sim.falling && pace > 0.25) {
+      footfall += dt * (2.6 + pace * 9.5);
+      if (footfall > Math.PI) { footfall -= Math.PI; sound.play('step'); }
     }
-    ambient(dt);
-    world.update(dt, clock, focus, camera);
-    kit.renderer.getDrawingBufferSize(viewSize);
-    particles.update(dt, viewSize.y, camera.fov);
+    train.update(dt, clock, {
+      speed: sim.speed, pressure: sim.pressure, lamps: sim.lamps, wagonOn: sim.wagonOn, flare: sim.flare, flareWarn: sim.flareWarn, stoked,
+      openCab: camera.position.z < 1.6 && sim.z < 9 && started, overBridge: terrain.gorge > 0.1, still: kit.reducedMotion,
+    });
+    terrain.update(sim.s, clock);
+    sky.update(dt, clock, camera, sim.speed, 1.2 + sim.gust * sim.gustSide * 15);
+    moon.target.position.set(0, 2, clamp(sim.z, -4, 96));
+    moon.position.copy(moon.target.position).addScaledVector(MOON, 55);
+    effects.run(dt, sim, train.adrift, started && sim.toStation < 170);
+    kit.renderer.getDrawingBufferSize(size);
+    glow.update(dt, size.y, camera.fov, FOG);
+    smoke.update(dt, size.y, camera.fov, FOG);
   };
 
-  const nearestFire = (): number => {
-    let best = 0;
-    for (const b of world.braziers) if (b.glow > 0.2) best = Math.max(best, b.glow * Math.max(0, 1 - Math.hypot(b.x - player.x, b.z - player.z) / 26));
-    return best;
+  const hear = (dt: number) => sound.update(dt, {
+    speed: sim.speed, pressure: sim.pressure, cab: clamp(1 - (sim.z - 2) / 40, 0, 1),
+    fire: sim.wagonOn ? clamp(1 - (WAGON.z0 - sim.z) / 45, 0, 1) : clamp(0.6 - train.adrift / 90, 0, 1),
+    gust: sim.sheltered ? sim.gust * 0.4 : sim.gust, hope: sim.lit / 3, bridge: terrain.gorge > 0.1,
+  });
+
+  const objective = (): string => {
+    if (sim.time < 14 && sim.coalFed < 2) return 'Shovel coal into the firebox';
+    if (sim.pressure < 0.24) return 'Pressure is failing: back to the cab';
+    const dark = LAMPS.length - sim.lit;
+    if (sim.wagonOn && (dark === 0 || sim.toBridge < 900)) return 'Uncouple the burning wagon at the tail';
+    if (dark > 0) return `Relight the signal lamps: ${sim.lit} of 3`;
+    return 'Keep the lamps lit to Far Harrow';
   };
 
-  // ---- drawing, with a soft glow on everything bright ----------------------
+  /** Says how to do the thing in reach, once each time it comes into reach. */
+  const prompt = (input: InputState) => {
+    const key = sim.work.kind === 'lamp' ? `lamp${sim.work.lamp}` : sim.work.kind;
+    if (key === prompted) return;
+    prompted = key;
+    const hold = input.device === 'touch' ? 'Hold Use' : input.device === 'gamepad' ? 'Hold X' : 'Hold E';
+    if (sim.work.kind === 'lamp') kit.hud.say(sim.lamps[sim.work.lamp] > 0 ? `${hold} to trim the lamp` : `${hold} to light the lamp`, 2.5);
+    else if (sim.work.kind === 'lever') kit.hud.say(`${hold} to pull the coupling. Duck from the fire.`, 3);
+    else if (sim.work.kind === 'coal' && sim.pressure < 0.9) {
+      const shovel = input.device === 'touch' ? 'Hold Shovel' : input.device === 'gamepad' ? 'Hold right trigger' : 'Hold left mouse or F';
+      kit.hud.say(`${shovel} to feed the fire`, sim.time < 1 ? 6 : 2.5);
+    }
+  };
+
+  const finish = (how: Ending) => {
+    done = true;
+    const won = how === 'arrived';
+    sound.play(won ? 'win' : 'lose');
+    sound.work(0);
+    kit.end({
+      won,
+      title: ENDINGS[how].title,
+      reason: ENDINGS[how].reason,
+      results: [
+        { label: 'Time', value: `${Math.floor(sim.time / 60)}:${String(Math.floor(sim.time % 60)).padStart(2, '0')}` },
+        { label: 'Line run', value: `${(sim.s / 1000).toFixed(1)} km` },
+        { label: 'Lamps burning', value: `${sim.lit} of 3` },
+        { label: 'Burning wagon', value: sim.wagonOn ? 'Still coupled' : 'Cut loose' },
+        { label: 'Coal shovelled', value: String(sim.coalFed) },
+        { label: 'Beams ducked', value: String(sim.dodged) },
+      ],
+    });
+  };
+
+  // ---- drawing, with a soft glow on everything bright --------------------------
   let composer: EffectComposer | null = null;
-  const sized = new THREE.Vector2();
   let composedAt = '';
+  const sized = new THREE.Vector2();
   const render = (renderer: THREE.WebGLRenderer) => {
     if (kit.quality === 'low') { renderer.render(scene, camera); return; }
     renderer.getDrawingBufferSize(sized);
@@ -310,7 +283,7 @@ function setup(kit: Kit): Game {
       const target = new THREE.WebGLRenderTarget(sized.x, sized.y, { type: THREE.HalfFloatType, samples: kit.quality === 'high' ? 4 : 0 });
       composer = new EffectComposer(renderer, target);
       composer.addPass(new RenderPass(scene, camera));
-      composer.addPass(new UnrealBloomPass(new THREE.Vector2(sized.x / 2, sized.y / 2), 0.5, 0.7, 1.0));
+      composer.addPass(new UnrealBloomPass(new THREE.Vector2(sized.x / 2, sized.y / 2), 0.55, 0.65, 1));
       composer.addPass(new OutputPass());
     }
     const key = `${sized.x}x${sized.y}`;
@@ -318,307 +291,120 @@ function setup(kit: Kit): Game {
     composer.render();
   };
 
+  const intent: Intent = { x: 0, z: 0, jump: false, duck: false, use: false, shovel: false };
+
   const game: Game = {
     scene,
     camera,
     render,
     start(options: RunOptions) {
-      ringMaterial.color.copy(robot.flameColor);
-      waveMaterial.color.copy(robot.flameColor);
-      endless = options.mode === 'endless';
-      const hard = options.difficulty === 'hard';
-      pace = hard ? 1.2 : 1;
-      damage = hard ? 0.34 : 0.25;
-      stage = endless ? 'endless' : 'kindle';
-      player.set(START.x, 0, START.z);
-      velocity.set(0, 0, 0);
-      facing = Math.PI;
+      runs += 1;
+      sim = new Sim(runs * 97 + Math.floor(Math.random() * 1e6), options.weather === 'blizzard');
+      terrain.setBeams(sim.beams);
+      train.reset();
+      glow.clear();
+      smoke.clear();
       camYaw = 0;
-      camPitch = 0.26;
-      time = 0; score = 0; progress = 0; health = 1; invulnerable = 0; hurtFlash = 0; energy = 1; flash = 0;
-      dashCharges = maxDash; dashTimer = 0; dashRefill = 0;
-      lit = 0; channel = 0; channelTarget = -2; promptFor = -2; spawnIn = 5; tollsDone = 0; tollIn = 0; hollowWounds = 0;
-      over = false;
+      camPitch = 0.27;
+      shake = 0; hurt = 0; stoked = 0; prompted = ''; lookIdle = 0;
       started = true;
-      burn.fill(0);
-      world.reset();
-      wisps.clearAll();
-      if (!endless) for (const b of world.braziers) wisps.guard(b.x, b.z, hard ? 4 : 3);
-      particles.clear();
-      ring.visible = false;
-      wave.visible = false;
-      sound.channel(0);
+      done = false;
+      sound.work(0);
       placeCamera(0, true);
-      const best = Number(kit.store.get(bestSlot())) || 0;
-      kit.hud.say(endless
-        ? 'Braziers burn out in this mode. Keep as many alight as you can.'
-        : `The garden has gone dark. Light the six braziers.${best > 0 ? ` Best so far: ${best}.` : ''}`, 6);
     },
     update(dt: number, input: InputState) {
-      time += dt;
-      invulnerable = Math.max(0, invulnerable - dt);
-      hurtFlash = Math.max(0, hurtFlash - dt * 2.5);
-      energy = Math.min(1, energy + (PULSE_RATE * dt) / (pace > 1 ? 1.15 : 1));
-
-      // Look and move.
+      if (done) return;
       camYaw -= input.look.x;
-      camPitch = Math.max(0.06, Math.min(1.25, camPitch - input.look.y));
-      let wantX = -Math.sin(camYaw) * input.move.y + Math.cos(camYaw) * input.move.x;
-      let wantZ = -Math.cos(camYaw) * input.move.y - Math.sin(camYaw) * input.move.x;
-      const want = Math.hypot(wantX, wantZ);
-
-      // What can be lit from here.
-      let target = -2;
-      if (stage === 'kindle' || stage === 'endless') {
-        let nearest = 3.1;
-        for (let i = 0; i < world.braziers.length; i += 1) {
-          const b = world.braziers[i];
-          const d = Math.hypot(b.x - player.x, b.z - player.z);
-          if (!b.lit && d < nearest) { nearest = d; target = i; }
-        }
-      } else if (stage === 'bell' && Math.hypot(player.x, player.z) < 4.6) {
-        target = -1;
+      camPitch = clamp(camPitch - input.look.y, 0.02, 1.2);
+      lookIdle = Math.abs(input.look.x) > 0.0005 ? 0 : lookIdle + dt;
+      // Running ahead with the view nearly along the train, it settles square to the roofs.
+      if (lookIdle > 0.35 && input.move.y > 0.5) {
+        const aft = Math.abs(turnTo(camYaw, Math.PI)) < Math.PI / 2 ? Math.PI : 0;
+        const off = turnTo(camYaw, aft);
+        if (Math.abs(off) < 0.65) camYaw += off * Math.min(1, dt * 2.2);
       }
-      if (target !== channelTarget) { channelTarget = target; channel = 0; }
-      if (target !== -2 && target !== promptFor) {
-        kit.hud.say(target === -1 ? `${useWord(input)} to ring the bell` : `${useWord(input)} to light the brazier`, 2.5);
+      intent.x = -Math.sin(camYaw) * input.move.y + Math.cos(camYaw) * input.move.x;
+      intent.z = -Math.cos(camYaw) * input.move.y - Math.sin(camYaw) * input.move.x;
+      intent.jump = input.pressed('jump');
+      intent.duck = input.held('secondary');
+      intent.use = input.held('use');
+      intent.shovel = input.held('primary');
+      sim.step(dt, intent);
+      for (const event of sim.events) {
+        // A held button asks again on every frame; the player is told once.
+        if (event.type === 'noshovel' && !input.pressed('primary')) continue;
+        show(event);
       }
-      promptFor = target;
-      const need = target === -1 ? BELL_SECONDS : LIGHT_SECONDS;
-      const channeling = target !== -2 && input.held('use');
-      if (channeling) {
-        channel += dt;
-        wantX *= 0.25;
-        wantZ *= 0.25;
-        if (Math.random() < dt * 30) {
-          const tx = target === -1 ? 0 : world.braziers[target].x;
-          const tz = target === -1 ? 0 : world.braziers[target].z;
-          const t = Math.random();
-          particles.emit({ x: lanternAt.x + (tx - lanternAt.x) * t, y: lanternAt.y + (2 - lanternAt.y) * t, z: lanternAt.z + (tz - lanternAt.z) * t, vx: 0, vy: 0.8, vz: 0, life: 0.5, size: 0.14, r: 2, g: 1.2, b: 0.5 });
-        }
-        if (channel >= need) {
-          channel = 0;
-          if (target === -1) {
-            stage = 'toll';
-            tollsDone = 0;
-            tollIn = 0;
-            score += Math.round(200 * pace);
-            kit.hud.say('The bell is waking. Stay close to it until the sixth toll.', 6);
-          } else {
-            light(target);
-          }
-        }
-      } else {
-        channel = Math.max(0, channel - dt * 2);
-      }
-      sound.channel(channeling ? channel / need + 0.01 : 0);
-
-      // Dash.
-      if (dashCharges < maxDash) {
-        dashRefill += dt;
-        if (dashRefill >= DASH_RECHARGE) { dashRefill = 0; dashCharges += 1; sound.play('ready'); }
-      } else {
-        dashRefill = 0;
-      }
-      if (input.pressed('dash') && dashCharges > 0 && dashTimer <= 0) {
-        dashCharges -= 1;
-        dashTimer = DASH_TIME;
-        if (want > 0.2) dashDirection.set(wantX / want, 0, wantZ / want); else dashDirection.set(Math.sin(facing), 0, Math.cos(facing));
-        invulnerable = Math.max(invulnerable, 0.38);
-        channel = 0;
-        sound.play('dash');
-      }
-      if (dashTimer > 0) {
-        dashTimer -= dt;
-        velocity.copy(dashDirection).multiplyScalar(DASH_SPEED);
-        for (let i = 0; i < 3; i += 1) {
-          particles.emit({ x: player.x + (Math.random() - 0.5) * 0.5, y: 0.4 + Math.random() * 1.1, z: player.z + (Math.random() - 0.5) * 0.5, vx: 0, vy: 0.2, vz: 0, life: 0.45, size: 0.3, r: robot.flameColor.r, g: robot.flameColor.g, b: robot.flameColor.b });
-        }
-      } else {
-        const ease = Math.min(1, dt * 12);
-        velocity.x += (wantX * SPEED - velocity.x) * ease;
-        velocity.z += (wantZ * SPEED - velocity.z) * ease;
-      }
-      player.x += velocity.x * dt;
-      player.z += velocity.z * dt;
-      world.resolve(player, RADIUS);
-      const speed = Math.hypot(velocity.x, velocity.z);
-      if (speed > 0.4) {
-        let turn = Math.atan2(velocity.x, velocity.z) - facing;
-        while (turn > Math.PI) turn -= Math.PI * 2;
-        while (turn < -Math.PI) turn += Math.PI * 2;
-        facing += turn * Math.min(1, dt * 12);
-      }
-
-      // Pulse.
-      if (input.pressed('primary')) {
-        if (energy >= PULSE_COST) {
-          energy -= PULSE_COST;
-          flash = kit.reducedMotion ? 0.25 : 1;
-          sound.play('pulse');
-          pulseAt(player.x, player.z, pulseRange);
-        } else {
-          sound.play('empty');
-        }
-      }
-
-      // The stages of the run.
-      if (stage === 'toll') {
-        tollIn -= dt;
-        if (tollIn <= 0) {
-          tollsDone += 1;
-          tollIn = TOLL_GAP;
-          world.toll();
-          sound.play('bell');
-          pulseAt(0, 0, 11);
-          events.shake(0.15);
-          if (tollsDone >= TOLLS) {
-            stage = 'hollow';
-            wisps.summonHollow(0, -HALF + 8, pace > 1 ? 8 : 6);
-            hollowWounds = 0;
-            sound.play('rumble');
-            kit.hud.say('The Hollow has come to the north gate. Pulse it when it is close, and dash clear of its ring.', 7);
-          }
-        }
-      } else if (stage === 'leave') {
-        if (player.z < -HALF - 1.3) {
-          score += Math.round((400 + Math.max(0, 420 - time) * 2 + health * 200) * pace);
-          progress = 1;
-          over = true;
-          sound.play('win');
-          kit.store.set(bestSlot(), Math.max(Math.floor(score), Number(kit.store.get(bestSlot())) || 0));
-          kit.end({
-            won: true,
-            title: 'The garden is lit',
-            reason: 'Six braziers burning, the bell rung, the Hollow broken, and you walked out by the north gate.',
-            results: [{ label: 'Time', value: `${Math.floor(time / 60)}:${String(Math.floor(time % 60)).padStart(2, '0')}` }, { label: 'Braziers lit', value: `${lit} of 6` }, { label: 'Tolls outlasted', value: String(tollsDone) }],
-          });
-          return;
-        }
-      } else if (stage === 'endless') {
-        for (let i = 0; i < world.braziers.length; i += 1) {
-          const b = world.braziers[i];
-          if (!b.lit) continue;
-          burn[i] -= dt;
-          if (burn[i] <= 0) { b.lit = false; lit = world.braziers.filter((x) => x.lit).length; kit.hud.say('A brazier has burned out.', 3); }
-        }
-        score += lit * dt * 12 * pace;
-      }
-      spawnIn -= dt;
-      if (spawnIn <= 0) spawn();
-      wisps.update(dt, clock, player.x, player.z, pace, damage, events);
-
-      // Progress never goes down.
-      let now = 0;
-      if (endless) now = 1 - Math.exp(-time / 240);
-      else if (stage === 'kindle') now = (lit / total) * 0.6;
-      else if (stage === 'bell') now = 0.6;
-      else if (stage === 'toll') now = 0.62 + (tollsDone / TOLLS) * 0.13;
-      else if (stage === 'hollow') now = 0.75 + Math.min(1, hollowWounds / Math.max(1, wisps.hollow.maxHp)) * 0.15;
-      else now = 0.9 + Math.min(0.09, (Math.max(0, -player.z - 20) / (HALF - 20)) * 0.09);
-      progress = Math.max(progress, now);
-
+      sound.work(sim.working ? Math.max(0.01, sim.effort) : 0);
       placeCamera(dt, false);
-      animate(dt, Math.min(1, speed / SPEED), channeling);
-
-      // Sound and the HUD.
-      let danger = 0;
-      if (wisps.hollow.active && !wisps.hollow.dying) danger = Math.max(0, 1 - Math.hypot(wisps.hollow.x - player.x, wisps.hollow.z - player.z) / 18);
-      sound.update(dt, { warmth: world.warmth, speed: Math.min(1, speed / SPEED), fire: nearestFire(), danger });
+      animate(dt, true);
+      hear(dt);
+      prompt(input);
 
       const hud = kit.hud;
-      if (stage === 'kindle') hud.objective(`Light the braziers: ${lit} of ${total}`);
-      else if (stage === 'bell') hud.objective('Ring the bell at the centre of the garden');
-      else if (stage === 'toll') hud.objective(`Stay by the bell: toll ${tollsDone} of ${TOLLS}`);
-      else if (stage === 'hollow') hud.objective('Drive off the Hollow at the north gate');
-      else if (stage === 'leave') hud.objective('Leave through the north gate');
-      else hud.objective(`Keep the braziers burning: ${lit} alight`);
-      hud.meter('health', 'Casing', health);
-      hud.meter('pulse', 'Pulse', energy);
-      hud.meter('hollow', 'The Hollow', wisps.hollow.active && !wisps.hollow.dying ? wisps.hollow.hp / wisps.hollow.maxHp : null);
-      hud.counter('dash', 'Dash', String(dashCharges));
-      hud.counter('lit', 'Braziers', `${lit} / ${total}`);
-      hud.counter('score', 'Score', String(Math.floor(score)));
-
-      const markers: Marker[] = [];
-      if (stage === 'kindle' || stage === 'endless') {
-        for (const b of world.braziers) if (!b.lit) markers.push({ x: b.x, y: 3.2, z: b.z, color: 'rgba(255, 176, 87, 0.95)' });
-      } else if (stage === 'bell' || stage === 'toll') {
-        markers.push({ x: 0, y: 7.6, z: 0, color: 'rgba(255, 224, 150, 0.95)', urgent: stage === 'bell' });
-      } else if (stage === 'hollow') {
-        markers.push({ x: wisps.hollow.x, y: 7.5, z: wisps.hollow.z, color: 'rgba(190, 150, 255, 0.95)', urgent: true });
-      } else {
-        markers.push({ x: 0, y: 5, z: -HALF - 1, color: 'rgba(170, 205, 255, 0.95)', urgent: true });
-      }
-      let ringAt: { x: number; y: number; z: number; progress: number } | null = null;
-      if (target !== -2 && channel > 0) {
-        ringAt = target === -1
-          ? { x: 0, y: 4, z: 0, progress: channel / BELL_SECONDS }
-          : { x: world.braziers[target].x, y: 3.2, z: world.braziers[target].z, progress: channel / LIGHT_SECONDS };
-      }
-      drawOverlay(hud.canvas, hud.layout(), { camera, markers, playerX: player.x, playerZ: player.z, health, hurt: hurtFlash, channel: ringAt, reducedMotion: kit.reducedMotion, time: clock });
-
-      if (health <= 0 && !over) {
-        over = true;
-        sound.play('lose');
-        sound.channel(0);
-        particles.burst(player.x, 1, player.z, 50, 5, 1.2, 0.4, 2, 0.7, 0.3, 1);
-        kit.store.set(bestSlot(), Math.max(Math.floor(score), Number(kit.store.get(bestSlot())) || 0));
-        const where: Record<Stage, string> = {
-          kindle: 'Your casing failed before every brazier was lit.',
-          bell: 'Your casing failed on the way to the bell.',
-          toll: 'Your casing failed while the bell was still tolling.',
-          hollow: 'The Hollow put your lantern out.',
-          leave: 'Your casing failed within sight of the gate.',
-          endless: 'The night ran longer than your lantern.',
-        };
-        kit.end({
-          won: false,
-          title: 'The dark closed in',
-          reason: where[stage],
-          results: endless
-            ? [{ label: 'Time held', value: `${Math.floor(time / 60)}:${String(Math.floor(time % 60)).padStart(2, '0')}` }, { label: 'Braziers lit', value: String(lit) }]
-            : [{ label: 'Time', value: `${Math.floor(time / 60)}:${String(Math.floor(time % 60)).padStart(2, '0')}` }, { label: 'Braziers lit', value: `${lit} of 6` }, { label: 'Tolls outlasted', value: String(tollsDone) }],
-        });
-      }
+      hud.objective(objective());
+      hud.meter('pressure', 'Boiler pressure', sim.pressure);
+      hud.meter('grip', 'Grip', sim.grip);
+      hud.counter('lamps', 'Lamps', `${sim.lit} / 3`);
+      hud.counter('score', 'Score', String(Math.floor(sim.score)));
+      drawOverlay(hud.canvas, hud.layout(), { camera, sim, beams: sim.beams, hurt, reducedMotion: kit.reducedMotion, player });
+      if (sim.ending) finish(sim.ending);
     },
     idle(dt: number) {
-      // Title and end screens: the garden stays alive and the camera circles.
-      // No circling after a win: the robot is in the gateway and the camera would pass through its walls.
-      if (!(over && progress >= 1)) camYaw += dt * (started ? 0.12 : 0.07);
-      hurtFlash = Math.max(0, hurtFlash - dt * 2.5);
-      velocity.set(0, 0, 0);
-      dashTimer = 0;
-      placeCamera(dt, false);
-      animate(dt, 0, false);
-      wisps.hover(clock);
-      sound.update(dt, { warmth: world.warmth, speed: 0, fire: nearestFire(), danger: 0 });
-      sound.channel(0);
       clearOverlay(kit.hud.canvas);
+      if (!started) {
+        // The title: the train runs on across the plateau, short of the gorge, seen from beside it.
+        titleTurn += dt * (kit.reducedMotion ? 0 : 0.08);
+        sim.s = (sim.s + sim.speed * dt) % 2200;
+        // Beside the title card on a wide view the engine stands to the right of it; on a phone, above it.
+        const upright = camera.aspect < 0.8;
+        camera.position.set(upright ? 9 : 8.2 + Math.sin(titleTurn) * 0.8, upright ? 7 : 4.4, (upright ? -30 : -21) + Math.sin(titleTurn * 0.7) * 1.5);
+        camera.lookAt(upright ? 0 : 5.6, upright ? -9 : 3.3, upright ? -6 : 4);
+        camera.updateMatrixWorld();
+      } else {
+        // The end: the train rolls to a stand, or runs on without the player.
+        const fell = sim.ending === 'fell' || sim.ending === 'grip';
+        const target = fell ? 18 : 0;
+        sim.speed += clamp(target - sim.speed, -4 * dt, 4 * dt);
+        if (sim.ending !== 'arrived' && sim.ending !== 'dark') sim.s += sim.speed * dt;
+        if (fell) sim.z += sim.speed * dt; else camYaw += dt * (kit.reducedMotion ? 0 : 0.1);
+        placeCamera(dt, false);
+      }
+      animate(dt, false);
+      hear(dt);
+      sound.work(0);
     },
     snapshot() {
       return {
-        score: Math.max(0, Math.floor(score)),
-        progress,
-        health,
-        stats: { dashCharges: maxDash, pulseRange, hitsToFall: Math.round(1 / damage), moveSpeed: SPEED },
+        score: Math.max(0, Math.floor(sim.score)),
+        progress: sim.progress,
+        health: sim.falling ? 0 : sim.grip,
+        stats: {
+          moveSpeed: RULES.runSpeed,
+          jumpHeight: Number(((RULES.jumpSpeed * RULES.jumpSpeed) / (2 * RULES.gravity)).toFixed(2)),
+          coalPerSwing: RULES.coal,
+          boilerPressure: Number(sim.pressure.toFixed(3)),
+          trainSpeed: Number(sim.speed.toFixed(1)),
+          lampsLit: sim.lit,
+          wagonCoupled: sim.wagonOn ? 1 : 0,
+          roofPosition: Number(sim.z.toFixed(1)),
+        },
       };
     },
   };
-  camYaw = 0.5;
-  placeCamera(0, true);
+  // On the title two lamps still burn and the third is dark.
+  sim.lamps = [0.8, 0, 0.9];
   return game;
 }
 
 export const gameDefinition: GameDefinition = {
-  title: 'Lamplight',
-  tagline: 'Light the garden. Wake the bell. Leave by the gate.',
-  briefing: 'The old garden has gone dark, and something lives in the dark. Roll between the six braziers and light each one, ring the bell at the centre, then drive off what guards the north gate.',
-  theme: { accent: '#ffb057', ink: '#f3ead8', surface: '#0a0f1a' },
-  actions: { primary: 'Pulse', dash: 'Dash', use: 'Light' },
+  title: 'Emberline',
+  tagline: 'Keep the fire in. Bring the night train home.',
+  briefing: 'You drive the night train across a frozen plateau. Shovel coal to hold the boiler pressure, run the roofs to relight three signal lamps, and uncouple the burning wagon before the bridge. Reach Far Harrow with all three lamps lit.',
+  theme: { accent: '#ffb24a', ink: '#f6ecd9', surface: '#0b1220' },
+  actions: { primary: 'Shovel', secondary: 'Duck', jump: 'Jump', use: 'Use' },
   options: [
-    { id: 'difficulty', label: 'Difficulty', choices: [{ id: 'standard', label: 'Standard' }, { id: 'hard', label: 'Hard' }] },
-    { id: 'mode', label: 'Mode', choices: [{ id: 'vigil', label: 'Vigil' }, { id: 'endless', label: 'Endless night' }] },
+    { id: 'weather', label: 'Weather', choices: [{ id: 'clear', label: 'Hard frost' }, { id: 'blizzard', label: 'Blizzard' }] },
   ],
   setup,
 };
