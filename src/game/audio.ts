@@ -2,7 +2,12 @@
 // time with the speed, the fire, a slow low chord, and an effect for each thing that happens.
 import type { Kit } from '../platform/kit/types';
 
-export type SoundName = 'scoop' | 'fed' | 'noshovel' | 'valve' | 'jump' | 'land' | 'mantle' | 'gustwarn' | 'gust' | 'beamwarn' | 'dodged' | 'beamhit' | 'flarewarn' | 'flare' | 'burnt' | 'lit' | 'blown' | 'uncoupled' | 'whistle' | 'slip' | 'win' | 'lose' | 'step';
+export type SoundName =
+  | 'scoop' | 'fed' | 'swing' | 'nofire' | 'filled' | 'flash' | 'noflash' | 'red' | 'coalfall' | 'singed'
+  | 'bitten' | 'robbed' | 'cleared' | 'howl' | 'oldhowl' | 'aboard' | 'oldaboard' | 'crouch' | 'dive' | 'struck'
+  | 'oldstruck' | 'oldgone' | 'owldown' | 'packgone' | 'valve' | 'jump' | 'land' | 'mantle' | 'gustwarn' | 'gust'
+  | 'beamwarn' | 'dodged' | 'beamhit' | 'flarewarn' | 'flare' | 'burnt' | 'lit' | 'blown' | 'uncoupled'
+  | 'whistle' | 'slip' | 'win' | 'lose' | 'step';
 
 export interface SoundState {
   speed: number;
@@ -17,6 +22,9 @@ export interface SoundState {
   hope: number;
   /** Over the gorge the rails ring hollow. */
   bridge: boolean;
+  /** How pressed the player is by the pack, 0 to 1: brings in the drum. */
+  danger: number;
+  storm: number;
 }
 
 export interface Sound {
@@ -149,6 +157,26 @@ export function createSound(kit: Kit): Sound {
   let jointAt = 0;
   let pluckAt = 0;
   let crackleAt = 0;
+  let drumAt = 0;
+  let drum = 0;
+  /** A voice in the wind: a glide up and a long fall. */
+  const howl2 = (at: number, base: number, long: number, peak: number) => {
+    for (const [k, level] of [[1, 1], [2.01, 0.35], [3.02, 0.12]]) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(base * k * 0.7, at);
+      osc.frequency.exponentialRampToValueAtTime(base * k * 1.3, at + long * 0.25);
+      osc.frequency.setTargetAtTime(base * k * 0.92, at + long * 0.55, long * 0.2);
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.exponentialRampToValueAtTime(peak * level, at + long * 0.2);
+      gain.gain.exponentialRampToValueAtTime(0.0001, at + long);
+      osc.connect(gain).connect(reverb);
+      gain.connect(dry);
+      osc.start(at);
+      osc.stop(at + long + 0.05);
+    }
+  };
 
   return {
     update(dt, s) {
@@ -156,9 +184,9 @@ export function createSound(kit: Kit): Sound {
       const now = ctx.currentTime;
       const v = Math.min(1, s.speed / 25);
       wind.filter.frequency.setTargetAtTime(420 + Math.sin(clock * 0.23) * 140 + s.gust * 500, now, 0.3);
-      wind.gain.gain.setTargetAtTime(0.05 + v * 0.09 + s.gust * 0.24, now, 0.25);
+      wind.gain.gain.setTargetAtTime(0.05 + v * 0.09 + s.gust * 0.24 + s.storm * 0.09, now, 0.25);
       howl.filter.frequency.setTargetAtTime(620 + Math.sin(clock * 0.9) * 120 + s.gust * 420, now, 0.2);
-      howl.gain.gain.setTargetAtTime(0.02 + s.gust * 0.26, now, 0.25);
+      howl.gain.gain.setTargetAtTime(0.02 + s.gust * 0.26 + s.storm * 0.05, now, 0.25);
       rumble.gain.gain.setTargetAtTime(v * 0.5, now, 0.3);
       roar.gain.gain.setTargetAtTime(Math.max(s.cab * 0.09 * (0.4 + s.pressure), s.fire * 0.24), now, 0.3);
       padFilter.frequency.setTargetAtTime(300 + s.hope * 900, now, 1);
@@ -197,6 +225,18 @@ export function createSound(kit: Kit): Sound {
         }
         pluckAt += 0.5;
       }
+      // The drum of a chase: comes in with the pack and quickens as it closes.
+      if (drumAt < now - 0.5) drumAt = now;
+      while (drumAt < now + 0.12) {
+        if (s.danger > 0.05) {
+          const strong = drum % 8 === 0 || drum % 8 === 3 || drum % 8 === 6;
+          if (strong) { tone('sine', 104, 46, drumAt, 0.26, 0.3 * s.danger); hush('lowpass', 420, 120, drumAt, 0.1, 0.16 * s.danger); }
+          else if (s.danger > 0.5) hush('highpass', 5200, 4200, drumAt, 0.05, 0.03 * s.danger, false, 0.002);
+          if (drum % 16 === 0) { const n = note(CHORDS[chord][1] - 12); tone('sawtooth', n, n, drumAt, 1.5, 0.035 * s.danger, true, 0.05); }
+        }
+        drum += 1;
+        drumAt += 0.23 - s.danger * 0.03;
+      }
       while (crackleAt < now + 0.1) {
         const near = Math.max(s.cab * 0.6, s.fire);
         if (near > 0.05) hush('highpass', 1800 + Math.random() * 2600, 1800, crackleAt, 0.04, near * (0.05 + Math.random() * 0.12), false, 0.002);
@@ -217,7 +257,40 @@ export function createSound(kit: Kit): Sound {
           tone('sine', 86, 44, now, 0.3, 0.32);
           clang(now, 420, 0.03, 0.25);
           break;
-        case 'noshovel': tone('triangle', 150, 120, now, 0.12, 0.08); break;
+        case 'nofire': case 'noflash': tone('triangle', 150, 120, now, 0.12, 0.1); hush('highpass', 3000, 1800, now, 0.1, 0.06); break;
+        case 'swing': hush('bandpass', 500, 2100, now, 0.2, 0.26, false, 0.07, 1.4); break;
+        case 'filled': [0, 7, 12].forEach((n, i) => tone('triangle', note(n + 12), note(n + 12), now + i * 0.06, 0.8, 0.07, true)); break;
+        case 'flash':
+          hush('bandpass', 420, 2600, now, 0.55, 0.5, true, 0.02, 0.6);
+          tone('sine', 160, 52, now, 0.4, 0.34);
+          [12, 19, 24].forEach((n) => tone('triangle', note(n), note(n), now, 0.9, 0.06, true));
+          break;
+        case 'red': hush('highpass', 2200, 4600, now, 0.9, 0.12, true, 0.1); tone('sawtooth', 220, 330, now, 0.5, 0.05, true, 0.1); break;
+        case 'coalfall': tone('sine', 1300, 320, now, 0.85, 0.035, true, 0.05); tone('sine', 140, 60, now + 0.88, 0.14, 0.12); break;
+        case 'singed': hush('highpass', 1800, 4200, now, 0.35, 0.18); tone('sine', 140, 70, now, 0.16, 0.18); break;
+        case 'bitten':
+          tone('sine', 150, 42, now, 0.34, 0.5);
+          hush('bandpass', 1500, 300, now, 0.3, 0.4, true, 0.006);
+          tone('sawtooth', 120, 64, now, 0.35, 0.16);
+          break;
+        case 'robbed': hush('bandpass', 1800, 420, now, 0.4, 0.34, true); [12, 8, 3].forEach((n, i) => tone('triangle', note(n), note(n - 0.3), now + i * 0.09, 0.5, 0.08, true)); break;
+        case 'cleared': hush('bandpass', 900, 2600, now, 0.22, 0.2, false, 0.04); tone('triangle', note(19), note(24), now, 0.25, 0.06, true); break;
+        case 'howl': howl2(now, 330, 2.1, 0.13); howl2(now + 0.8, 392, 1.9, 0.08); break;
+        case 'oldhowl': howl2(now, 165, 3.2, 0.24); howl2(now + 0.5, 196, 3, 0.14); howl2(now + 1.3, 131, 2.8, 0.16); break;
+        case 'aboard': tone('sine', 110, 50, now, 0.18, 0.28); hush('lowpass', 700, 180, now, 0.16, 0.24, true); break;
+        case 'oldaboard': tone('sine', 82, 28, now, 0.8, 0.7); hush('lowpass', 900, 90, now, 0.6, 0.6, true); clang(now, 120, 0.12, 1.2); break;
+        case 'crouch': tone('sawtooth', 74, 108, now, 0.42, 0.17, false, 0.1); hush('bandpass', 260, 620, now, 0.42, 0.2, false, 0.12, 3); break;
+        case 'dive': tone('triangle', 1250, 620, now, 0.5, 0.11, true, 0.03); tone('triangle', 1480, 700, now + 0.16, 0.6, 0.1, true, 0.03); break;
+        case 'struck': clang(now, 360, 0.16, 0.5); hush('highpass', 2400, 5200, now, 0.4, 0.34, true, 0.002); tone('sine', 170, 46, now, 0.22, 0.5); break;
+        case 'oldstruck': clang(now, 230, 0.2, 0.9); hush('bandpass', 1700, 420, now, 0.3, 0.44, true, 0.002); tone('sine', 120, 34, now, 0.4, 0.6); break;
+        case 'oldgone':
+          howl2(now, 150, 2.6, 0.2);
+          hush('highpass', 1800, 6200, now, 1.6, 0.42, true, 0.004);
+          tone('sine', 100, 26, now, 1.1, 0.75);
+          [0, 7, 12, 16, 19, 24].forEach((n, i) => tone('triangle', note(n), note(n), now + 0.5 + i * 0.12, 2.2, 0.11, true));
+          break;
+        case 'owldown': hush('highpass', 3200, 6000, now, 0.3, 0.26, true, 0.002); [12, 16, 19].forEach((n, i) => tone('triangle', note(n), note(n), now + 0.04 + i * 0.05, 0.6, 0.08, true)); break;
+        case 'packgone': howl2(now, 300, 2.4, 0.06); howl2(now + 0.6, 262, 2.4, 0.05); break;
         case 'valve': hush('highpass', 2600, 5200, now, 1.5, 0.14, true, 0.05); break;
         case 'step': hush('lowpass', 480 + Math.random() * 200, 160, now, 0.07, 0.13, false, 0.004); break;
         case 'jump': hush('bandpass', 420, 1100, now, 0.16, 0.13, false, 0.02); break;

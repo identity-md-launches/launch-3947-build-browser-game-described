@@ -1,7 +1,8 @@
-// Emberline. A night train on a frozen plateau: keep the boiler up, relight the three signal lamps
-// along the roofs, cut the burning wagon loose before the bridge, and reach the far station.
+// Emberline. A night train on a frozen plateau: keep the boiler up, carry fire to the three signal lamps
+// along the roofs, cut the burning wagon loose before the bridge, fight off the frost that hunts the
+// light, and reach the far station.
 //
-// The rules are in sim.ts and the shape of the train and the line in layout.ts. This file joins them
+// The rules are in sim.ts and pack.ts, the course of the night in night.ts and the shape of the train and the line in layout.ts. This file joins them
 // to the kit: input to the rules, and what the rules report to the models, the sound and the read-outs.
 import * as THREE from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
@@ -11,13 +12,16 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import type { Game, GameDefinition, InputState, Kit, RunOptions } from '../platform/kit/types';
 import { createSound } from './audio';
 import { Effects } from './effects';
+import { buildBeasts } from './beasts';
 import { buildEngineer } from './engineer';
-import { GUARD, LAMPS, WAGON } from './layout';
+import { GUARD, LAMPS, STATION, WAGON } from './layout';
 import { makeMaterials, nightEnvironment } from './materials';
+import { levelOf, type Part } from './night';
 import { clamp, turnTo } from './noise';
 import { clearOverlay, drawOverlay } from './overlay';
 import { Particles } from './particles';
 import { RULES, Sim, type Ending, type Intent, type SimEvent } from './sim';
+import { buildStrokes } from './strokes';
 import { buildSky, FOG_COLOR, MOON } from './sky';
 import { buildTerrain } from './terrain';
 import { buildTrain } from './train';
@@ -39,7 +43,8 @@ function setup(kit: Kit): Game {
   const camera = new THREE.PerspectiveCamera(58, 16 / 9, 0.1, 1600);
   kit.renderer.toneMappingExposure = 1.25;
   scene.background = FOG_COLOR;
-  scene.fog = new THREE.FogExp2(FOG_COLOR.getHex(), FOG);
+  const fog = new THREE.FogExp2(FOG_COLOR.getHex(), FOG);
+  scene.fog = fog;
   scene.environment = nightEnvironment(kit);
   scene.environmentIntensity = 0.7;
 
@@ -51,7 +56,9 @@ function setup(kit: Kit): Game {
   const glow = new Particles(kit.quality === 'low' ? 700 : 2200, 'glow');
   const smoke = new Particles(kit.quality === 'low' ? 260 : 800, 'smoke');
   const effects = new Effects(glow, smoke, kit.quality === 'low' ? 0.45 : 1);
-  scene.add(terrain.group, train.group, sky.group, engineer.group, glow.points, smoke.points);
+  const beasts = buildBeasts(kit, materials, smoke, glow);
+  const strokes = buildStrokes(kit, materials, glow, smoke);
+  scene.add(beasts.group, strokes.group, terrain.group, train.group, sky.group, engineer.group, glow.points, smoke.points);
 
   scene.add(new THREE.HemisphereLight(0x6f8fc4, 0x2a3448, 0.6));
   const moon = new THREE.DirectionalLight(0xa9c4ff, 1.65);
@@ -73,7 +80,7 @@ function setup(kit: Kit): Game {
 
   // ---- the run ---------------------------------------------------------------
   let runs = 0;
-  let sim = new Sim(1, false);
+  let sim = new Sim(1, 'clear');
   let clock = 0;
   let camYaw = 0;
   let camPitch = 0.27;
@@ -83,6 +90,17 @@ function setup(kit: Kit): Game {
   let stoked = 0;
   let footfall = 0;
   let prompted = '';
+  let device: InputState['device'] = 'keyboard';
+  let freeze = 0;
+  let punch = 0;
+  let danger = 0;
+  let sayFor = 0;
+  let sayWeight = 0;
+  let toldFire = false;
+  let cheer = 0;
+  /** Frames on the title for which the pack is drawn, too small to see, so its first leap does not stall. */
+  let warming = 3;
+  const told = new Set<string>();
   let started = false;
   let done = false;
   let titleTurn = 0;
@@ -102,7 +120,8 @@ function setup(kit: Kit): Game {
       focus.y += (wanted.y - focus.y) * (1 - Math.exp(-dt * (sim.grounded ? 9 : 5)));
     }
     // On an upright phone the view is narrow: stand further back.
-    const distance = CAMERA_DISTANCE * (camera.aspect < 0.8 ? 1.25 : 1);
+    // With the pack about, a little further still, to see round the fight.
+    const distance = CAMERA_DISTANCE * (camera.aspect < 0.8 ? 1.25 : 1) * (1 + danger * 0.16);
     const flat = Math.cos(camPitch) * distance;
     camera.position.set(focus.x + Math.sin(camYaw) * flat, focus.y + Math.sin(camPitch) * distance, focus.z + Math.cos(camYaw) * flat);
     // Never through a roof.
@@ -118,7 +137,37 @@ function setup(kit: Kit): Game {
     camera.updateMatrixWorld();
   };
 
+  /** A line to the player. A weightier one is not cut short by a lighter one. */
+  const tell = (text: string, seconds: number, weight = 1) => {
+    if (sayFor > 0 && weight < sayWeight) return;
+    kit.hud.say(text, seconds);
+    sayFor = seconds;
+    sayWeight = weight;
+  };
+  /** The same, once in a run: for what has to be learnt. */
+  const teach = (key: string, text: string, seconds: number): boolean => {
+    if (told.has(key)) return false;
+    told.add(key);
+    tell(text, seconds, 3);
+    return true;
+  };
+  const control = (keyboard: string, touch: string, pad: string): string => (device === 'touch' ? touch : device === 'gamepad' ? pad : keyboard);
+  const strikeKey = () => control('F or left mouse', 'Shovel', 'Right trigger');
+  const flashKey = () => control('Shift', 'Flash', 'B');
+
   const kick = (amount: number) => { if (!kit.reducedMotion) shake = Math.max(shake, amount); };
+
+  /** A moment held still, and the view drawn in or thrown back: the weight of a blow. */
+  const weigh = (seconds: number, view: number) => { freeze = Math.max(freeze, seconds); if (!kit.reducedMotion) punch = view; };
+
+  const openPart = (part: Part) => {
+    switch (part) {
+      case 'cutting': tell('The pines close in. Duck when the bell rings.', 4, 2); break;
+      case 'storm': tell('The storm comes down. Gusts are harder and lamps burn faster.', 4.5, 2); break;
+      case 'harbour': tell('The storm is lifting. Trim the lamps for the platform.', 4.5, 2); break;
+      default:
+    }
+  };
 
   /** Shows and sounds one thing the rules report. */
   const show = (event: SimEvent) => {
@@ -129,25 +178,27 @@ function setup(kit: Kit): Game {
         const left = LAMPS.length - sim.lit;
         sound.play('lit');
         effects.lampLit(lamp.x, lamp.y, lamp.z);
-        kit.hud.say(left > 0 ? `Lamp lit. ${left} still dark.` : sim.wagonOn ? 'All three lamps burn. Now the wagon.' : 'All three lamps burn. Keep them lit.', 3.5);
+        strokes.pulse(lamp.x, lamp.y + 1.4, lamp.z, 0xffb050, 60);
+        if (sim.pack.old === null) tell(left > 0 ? `Lamp lit. ${left} still dark.` : sim.wagonOn ? 'All three lamps burn. Now the wagon.' : 'All three lamps burn. Keep them lit.', 3);
         break;
       }
       case 'blown': {
         const lamp = LAMPS[event.lamp];
         sound.play('blown');
         effects.lampOut(lamp.x, lamp.y, lamp.z);
-        kit.hud.say('The wind has put a lamp out.', 3.5);
+        tell(sim.pack.wolves.some((wolf) => wolf.state === 'smother' && wolf.lamp === event.lamp) ? 'A wolf has smothered a lamp.' : 'The wind has put a lamp out.', 3, 2);
         break;
       }
       case 'fed': sound.play('fed'); stoked = 1; effects.stoke(); break;
       case 'valve':
         sound.play('valve');
         effects.valve();
-        kit.hud.say('Full pressure. The boiler will hold for a while.', 3);
+        tell('Full pressure. The boiler can take no more.', 2.5);
         break;
+      case 'jump': sound.play('jump'); effects.landing(x, y, z); break;
       case 'land': sound.play('land'); effects.landing(x, y, z); break;
       case 'mantle': sound.play('mantle'); kick(0.05); break;
-      case 'caught': sound.play('mantle'); hurt = 0.6; kick(0.2); kit.hud.say('You caught the edge. Your grip will not take many of those.', 3); break;
+      case 'caught': sound.play('mantle'); hurt = 0.6; kick(0.2); weigh(0.05, -2); tell('You caught the edge. Your grip will not take many of those.', 3, 2); break;
       case 'gust': sound.play('gust'); kick(0.08); break;
       case 'dodged': sound.play('dodged'); kick(0.05); break;
       case 'beamhit':
@@ -155,7 +206,9 @@ function setup(kit: Kit): Game {
         hurt = 1;
         kick(0.45);
         effects.struck(x, y, z);
-        kit.hud.say('Struck by a beam. Duck when the bell sounds.', 3);
+        weigh(0.07, 4);
+        strokes.pulse(x, y + 1.7, z, 0xffe0b0, 40);
+        tell('Struck by a beam. Duck when the bell rings.', 3, 2);
         break;
       case 'flarewarn': if (z > GUARD.z0) sound.play('flarewarn'); break;
       case 'flare': if (z > GUARD.z0 - 14) { sound.play('flare'); kick(0.07); } break;
@@ -164,24 +217,93 @@ function setup(kit: Kit): Game {
         hurt = 1;
         kick(0.3);
         effects.scorched(x, y, z);
-        kit.hud.say('The fire caught you. Duck when it roars.', 3);
+        weigh(0.06, 4);
+        strokes.pulse(x, y + 1, z, 0xff7a2a, 70);
+        tell('The fire caught you. Duck when it roars.', 3, 2);
         break;
       case 'uncoupled':
         sound.play('uncoupled');
         kick(0.3);
         effects.cutLoose();
-        kit.hud.say(sim.lit === 3 ? 'The wagon is away. Hold the lamps to Far Harrow.' : 'The wagon is away. Now the lamps.', 4);
+        weigh(0.08, 5);
+        strokes.pulse(0, 3.4, GUARD.z1 + 0.6, 0xffc070, 110);
+        tell(sim.lit === 3 ? 'The wagon is away. From here, lantern fire comes only from the firebox.' : 'The wagon is away. Now the lamps.', 4.5, 2);
         break;
       case 'whistle':
         sound.play('whistle');
-        if (sim.wagonOn) kit.hud.say('The bridge is close. Pull the coupling at the tail.', 4.5);
+        if (sim.wagonOn) tell('The bridge is close. Pull the coupling at the tail.', 4.5, 4);
         break;
-      case 'bridge': kit.hud.say('Over the gorge. The girders are low.', 3); break;
+      case 'bridge': tell('Over the gorge. The girders are low.', 3, 2); break;
       case 'station':
         sound.play('whistle');
-        kit.hud.say(sim.lit === 3 ? 'Far Harrow ahead. Three lamps burning.' : 'Far Harrow ahead, and a lamp is out.', 4.5);
+        tell(sim.lit === 3 ? 'Far Harrow ahead. Three lamps burning.' : 'Far Harrow ahead, and a lamp is out.', 4.5, 3);
         break;
-      case 'noshovel': sound.play('noshovel'); kit.hud.say('The coal is in the cab, behind the engine.', 2.2); break;
+      case 'nofire':
+        sound.play('nofire');
+        tell(sim.wagonOn ? 'The lantern is too low. Take fire from the firebox or the burning wagon.' : 'The lantern is too low. Take fire from the firebox.', 3, 2);
+        break;
+      case 'filled': sound.play('filled'); strokes.pulse(x, y + 1.2, z, 0xffb050, 26); tell(sim.byWagon ? 'The wagon fire has filled your lantern.' : 'The lantern is full. Carry it to the lamps.', 2.6); break;
+      case 'flash':
+        sound.play('flash');
+        effects.flashed(x, y, z);
+        strokes.pulse(x, y + 2.2, z, 0xffbc60, 190);
+        weigh(0.05, 6);
+        kick(0.12);
+        break;
+      case 'noflash': sound.play('noflash'); tell('The lantern is too low to flash.', 2, 2); break;
+      case 'red': sound.play('red'); tell('In the red: faster, double score, but burning coal falls on the roofs.', 4.5, 2); break;
+      case 'coalfall': sound.play('coalfall'); break;
+      case 'singed': sound.play('singed'); hurt = 0.5; kick(0.12); effects.scorched(x, y - 0.6, z); break;
+      case 'bitten':
+        sound.play('bitten');
+        hurt = 1;
+        kick(0.35);
+        weigh(0.07, 4);
+        effects.struck(x, y - 0.6, z);
+        strokes.pulse(x, y + 1, z, 0x9fdcff, 44);
+        tell('Bitten. Strike a wolf as it crouches, or jump its spring.', 3, 2);
+        break;
+      case 'robbed':
+        sound.play('robbed');
+        hurt = 0.7;
+        kick(0.2);
+        weigh(0.05, 3);
+        strokes.pulse(x, y + 1.5, z, 0xffa040, 50);
+        tell('An owl took fire from your lantern. Duck under it, or strike it down.', 3, 2);
+        break;
+      case 'cleared': sound.play('cleared'); strokes.pulse(x, y, z, 0xbfe6ff, 16); break;
+      case 'part': openPart(event.part); break;
+      case 'coming':
+        if (event.what.old) {
+          sound.play('oldhowl');
+          tell(`Old Rime is coming. It takes ${sim.weather.oldHealth} blows to break him.`, 5, 4);
+        } else if (event.what.wolves > 0) {
+          sound.play('howl');
+          if (!teach('wolf', `Rime wolves hunt the lamps. ${strikeKey()} to strike them off the roof.`, 5.5)) tell(event.what.wolves > 1 ? 'Wolves beside the train.' : 'A wolf beside the train.', 2.5);
+        } else teach('owl', `Rime owls hunt your lantern. Duck under them, or ${strikeKey()} to strike and take their fire.`, 5.5);
+        break;
+      case 'aboard': sound.play('aboard'); effects.landing(event.x, event.y, event.z); break;
+      case 'oldaboard':
+        sound.play('oldaboard');
+        kick(0.4);
+        effects.shattered(event.x, event.y - 0.6, event.z, false);
+        teach('flash', `${flashKey()} to flash the lantern: it staggers him, for a third of your fire.`, 4.5);
+        break;
+      case 'crouch': sound.play('crouch'); strokes.pulse(event.x, event.y + 0.9, event.z, 0x7fdcff, 14); break;
+      case 'dive': sound.play('dive'); break;
+      case 'struck': {
+        const { blow } = event;
+        const big = blow.kind === 'oldgone';
+        sound.play(blow.kind === 'owl' ? 'owldown' : blow.kind === 'old' ? 'oldstruck' : big ? 'oldgone' : 'struck');
+        effects.shattered(blow.x, blow.y, blow.z, big);
+        strokes.pulse(blow.x, blow.y + 0.8, blow.z, blow.kind === 'owl' ? 0xffc080 : 0xa8e2ff, big ? 200 : 55);
+        weigh(big ? 0.16 : 0.055, big ? 7 : -2.5);
+        kick(big ? 0.5 : 0.16);
+        if (big) tell('Old Rime is broken. The storm loses its heart.', 4.5, 4);
+        else if (blow.kind === 'owl' && sim.flash <= 0.9) tell('Struck down. Its fire is yours.', 2);
+        break;
+      }
+      case 'packgone': sound.play('packgone'); tell('The frost turns back from the lights.', 3, 2); break;
       default: sound.play(event.type);
     }
   };
@@ -192,19 +314,31 @@ function setup(kit: Kit): Game {
     hurt = Math.max(0, hurt - dt * 2.2);
     stoked = Math.max(0, stoked - dt * 2);
     player.set(sim.x, sim.y, sim.z);
+    sayFor = Math.max(0, sayFor - dt);
     engineer.group.position.copy(player);
     engineer.group.rotation.y = sim.facing;
     const pace = playing ? Math.min(1, Math.hypot(sim.vx, sim.vz) / RULES.runSpeed) : 0;
     engineer.update(dt, {
       time: clock, speed: pace, grounded: sim.grounded, climb: sim.vy, ducked: sim.ducked, falling: sim.falling, stunned: sim.stun > 0.1,
-      working: sim.working && sim.work.kind === 'lamp' ? 'lamp' : sim.working && sim.work.kind === 'lever' ? 'lever' : 'none',
+      working: sim.filling ? 'fire' : sim.working && sim.work.kind === 'lamp' ? 'lamp' : sim.working && sim.work.kind === 'lever' ? 'lever' : 'none',
       swing: sim.swing > 0 ? 1 - sim.swing / RULES.swingTime : 0, inCab: sim.inCab && pace < 0.45,
       gust: sim.sheltered ? 0 : sim.gust * sim.gustSide, facing: sim.facing,
+      blow: sim.blow > 0 ? 1 - sim.blow / RULES.blowTime : 0, flash: sim.flash, fire: sim.lantern,
     });
     engineer.group.updateMatrixWorld(true);
     engineer.lantern.getWorldPosition(lanternAt);
     lanternLight.position.set(lanternAt.x + Math.sin(sim.facing) * 0.5, lanternAt.y + 0.6, lanternAt.z + Math.cos(sim.facing) * 0.5);
-    lanternLight.intensity = 6 * (0.93 + Math.sin(clock * 15) * 0.07);
+    // The lantern lights as far as the fire in it allows.
+    const low = sim.lantern > 0.02 && sim.lantern < 0.28 ? 0.7 + 0.3 * Math.abs(Math.sin(clock * 8)) : 1;
+    lanternLight.intensity = (1.2 + sim.lantern * 9) * low * (0.93 + Math.sin(clock * 15) * 0.07);
+    lanternLight.distance = 6 + sim.lantern * 5;
+    if (playing && sim.filling && Math.random() < dt * 60) effects.drawn(0, 2.1, 1.3, lanternAt.x, lanternAt.y, lanternAt.z);
+    if (playing && sim.byWagon && sim.lantern < 1 && Math.random() < dt * 60) effects.drawn(0, 4.4, WAGON.z0 + 0.3, lanternAt.x, lanternAt.y, lanternAt.z);
+    if (warming > 0) { warming -= 1; beasts.warm(wanted.set(0, 0, -20).applyMatrix4(camera.matrixWorld)); } else beasts.update(dt, clock, sim, camera.position);
+    strokes.update(dt, clock, sim);
+    const haze = FOG * (1 + sim.storm * 1.35);
+    fog.density += (haze - fog.density) * Math.min(1, dt * 1.5);
+    if (Math.abs(punch) > 0.01) { punch *= Math.max(0, 1 - dt * 9); camera.fov = 58 + punch; camera.updateProjectionMatrix(); }
     if (sim.grounded && !sim.falling && pace > 0.25) {
       footfall += dt * (2.6 + pace * 9.5);
       if (footfall > Math.PI) { footfall -= Math.PI; sound.play('step'); }
@@ -214,42 +348,54 @@ function setup(kit: Kit): Game {
       openCab: camera.position.z < 1.6 && sim.z < 9 && started, overBridge: terrain.gorge > 0.1, still: kit.reducedMotion,
     });
     terrain.update(sim.s, clock);
-    sky.update(dt, clock, camera, sim.speed, 1.2 + sim.gust * sim.gustSide * 15);
+    sky.update(dt, clock, camera, sim.speed, 1.2 + sim.gust * sim.gustSide * 15 + sim.storm * 5 * sim.gustSide, sim.storm);
     moon.target.position.set(0, 2, clamp(sim.z, -4, 96));
     moon.position.copy(moon.target.position).addScaledVector(MOON, 55);
     effects.run(dt, sim, train.adrift, started && sim.toStation < 170);
     kit.renderer.getDrawingBufferSize(size);
-    glow.update(dt, size.y, camera.fov, FOG);
-    smoke.update(dt, size.y, camera.fov, FOG);
+    glow.update(dt, size.y, camera.fov, fog.density);
+    smoke.update(dt, size.y, camera.fov, fog.density);
   };
 
   const hear = (dt: number) => sound.update(dt, {
     speed: sim.speed, pressure: sim.pressure, cab: clamp(1 - (sim.z - 2) / 40, 0, 1),
     fire: sim.wagonOn ? clamp(1 - (WAGON.z0 - sim.z) / 45, 0, 1) : clamp(0.6 - train.adrift / 90, 0, 1),
-    gust: sim.sheltered ? sim.gust * 0.4 : sim.gust, hope: sim.lit / 3, bridge: terrain.gorge > 0.1,
+    gust: sim.sheltered ? sim.gust * 0.4 : sim.gust, hope: sim.lit / 3, bridge: terrain.gorge > 0.1, danger, storm: sim.storm,
   });
 
   const objective = (): string => {
-    if (sim.time < 14 && sim.coalFed < 2) return 'Shovel coal into the firebox';
+    if (sim.coalFed < 2 && sim.time < 20) return 'Shovel coal into the firebox';
     if (sim.pressure < 0.24) return 'Pressure is failing: back to the cab';
     const dark = LAMPS.length - sim.lit;
+    if (sim.lit === 0 && !sim.everFilled && sim.lantern < 0.9 && sim.relit === 0) return 'Fill your lantern at the firebox';
+    if (sim.pack.old) return dark > 0 ? `Break Old Rime. Lamps lit: ${sim.lit} of 3` : 'Break Old Rime before he smothers the lamps';
     if (sim.wagonOn && (dark === 0 || sim.toBridge < 900)) return 'Uncouple the burning wagon at the tail';
+    if (dark > 0 && sim.lantern < RULES.lampFire) return sim.wagonOn ? 'Fetch fire: the firebox or the burning wagon' : 'Fetch fire from the firebox';
     if (dark > 0) return `Relight the signal lamps: ${sim.lit} of 3`;
     return 'Keep the lamps lit to Far Harrow';
   };
 
   /** Says how to do the thing in reach, once each time it comes into reach. */
   const prompt = (input: InputState) => {
-    const key = sim.work.kind === 'lamp' ? `lamp${sim.work.lamp}` : sim.work.kind;
+    const wantsFire = sim.work.kind === 'coal' && sim.coalFed >= 2 && sim.lantern < 0.9;
+    const key = sim.work.kind === 'lamp' ? `lamp${sim.work.lamp}` : wantsFire ? 'fire' : sim.work.kind;
     if (key === prompted) return;
     prompted = key;
+    if (key === 'coal' && toldFire && sim.pressure > 0.6) return;
     const hold = input.device === 'touch' ? 'Hold Use' : input.device === 'gamepad' ? 'Hold X' : 'Hold E';
-    if (sim.work.kind === 'lamp') kit.hud.say(sim.lamps[sim.work.lamp] > 0 ? `${hold} to trim the lamp` : `${hold} to light the lamp`, 2.5);
-    else if (sim.work.kind === 'lever') kit.hud.say(`${hold} to pull the coupling. Duck from the fire.`, 3);
+    if (sim.work.kind === 'lamp') { if (sim.lantern >= sim.fireFor(sim.work.lamp)) tell(sim.lamps[sim.work.lamp] > 0 ? `${hold} to trim the lamp` : `${hold} to light the lamp`, 2.5); else tell('The lantern is too low for this lamp', 2.5); }
+    else if (sim.work.kind === 'lever') tell(`${hold} to pull the coupling. Duck when the fire roars.`, 4, 2);
+    else if (wantsFire) { toldFire = true; tell(`${hold} to take fire into your lantern`, 4); }
     else if (sim.work.kind === 'coal' && sim.pressure < 0.9) {
       const shovel = input.device === 'touch' ? 'Hold Shovel' : input.device === 'gamepad' ? 'Hold right trigger' : 'Hold left mouse or F';
-      kit.hud.say(`${shovel} to feed the fire`, sim.time < 1 ? 6 : 2.5);
+      tell(`${shovel} to feed the fire`, sim.time < 1 ? 6 : 2.5);
     }
+  };
+
+  /** How well the night went, for a run that was won. */
+  const rating = (): string => {
+    const marks = (sim.oldDown ? 1 : 0) + (sim.grip >= 0.5 ? 1 : 0) + (sim.blown <= 4 ? 1 : 0);
+    return marks === 3 ? 'Master of the line' : marks === 2 ? 'Driver' : marks === 1 ? 'Fireman' : 'Stoker';
   };
 
   const finish = (how: Ending) => {
@@ -263,11 +409,11 @@ function setup(kit: Kit): Game {
       reason: ENDINGS[how].reason,
       results: [
         { label: 'Time', value: `${Math.floor(sim.time / 60)}:${String(Math.floor(sim.time % 60)).padStart(2, '0')}` },
-        { label: 'Line run', value: `${(sim.s / 1000).toFixed(1)} km` },
+        won ? { label: 'Rating', value: rating() } : { label: 'Line run', value: `${(sim.s / 1000).toFixed(1)} of ${(STATION / 1000).toFixed(1)} km` },
         { label: 'Lamps burning', value: `${sim.lit} of 3` },
-        { label: 'Burning wagon', value: sim.wagonOn ? 'Still coupled' : 'Cut loose' },
-        { label: 'Coal shovelled', value: String(sim.coalFed) },
-        { label: 'Beams ducked', value: String(sim.dodged) },
+        { label: 'Burning wagon', value: sim.wagonOn ? 'Still coupled' : `Cut ${Math.round(sim.cutAt / 10) * 10} m early` },
+        { label: 'Wolves and owls beaten', value: String(sim.wolvesDown + sim.owlsDown) },
+        { label: 'Old Rime', value: sim.oldDown ? 'Broken' : sim.s < 4650 ? 'Not met' : 'Escaped' },
       ],
     });
   };
@@ -291,7 +437,7 @@ function setup(kit: Kit): Game {
     composer.render();
   };
 
-  const intent: Intent = { x: 0, z: 0, jump: false, duck: false, use: false, shovel: false };
+  const intent: Intent = { x: 0, z: 0, jump: false, duck: false, use: false, shovel: false, flash: false };
 
   const game: Game = {
     scene,
@@ -299,7 +445,7 @@ function setup(kit: Kit): Game {
     render,
     start(options: RunOptions) {
       runs += 1;
-      sim = new Sim(runs * 97 + Math.floor(Math.random() * 1e6), options.weather === 'blizzard');
+      sim = new Sim(runs * 97 + Math.floor(Math.random() * 1e6), levelOf(options.difficulty));
       terrain.setBeams(sim.beams);
       train.reset();
       glow.clear();
@@ -307,6 +453,11 @@ function setup(kit: Kit): Game {
       camYaw = 0;
       camPitch = 0.27;
       shake = 0; hurt = 0; stoked = 0; prompted = ''; lookIdle = 0;
+      freeze = 0; punch = 0; danger = 0; sayFor = 0; toldFire = false; cheer = 0;
+      told.clear();
+      camera.fov = 58;
+      camera.updateProjectionMatrix();
+      fog.density = FOG * (1 + sim.storm * 1.35);
       started = true;
       done = false;
       sound.work(0);
@@ -314,6 +465,7 @@ function setup(kit: Kit): Game {
     },
     update(dt: number, input: InputState) {
       if (done) return;
+      device = input.device;
       camYaw -= input.look.x;
       camPitch = clamp(camPitch - input.look.y, 0.02, 1.2);
       lookIdle = Math.abs(input.look.x) > 0.0005 ? 0 : lookIdle + dt;
@@ -329,23 +481,29 @@ function setup(kit: Kit): Game {
       intent.duck = input.held('secondary');
       intent.use = input.held('use');
       intent.shovel = input.held('primary');
-      sim.step(dt, intent);
-      for (const event of sim.events) {
-        // A held button asks again on every frame; the player is told once.
-        if (event.type === 'noshovel' && !input.pressed('primary')) continue;
-        show(event);
-      }
+      intent.flash = input.pressed('dash');
+      // A blow holds the moment for a few frames.
+      freeze = Math.max(0, freeze - dt);
+      const step = freeze > 0 ? dt * 0.15 : dt;
+      sim.step(step, intent);
+      for (const event of sim.events) show(event);
+      const near = sim.pack.wolves.filter((wolf) => wolf.state !== 'flung').length + sim.pack.owls.length;
+      danger += (clamp((sim.pack.old ? 0.65 : 0) + near * 0.4, 0, 1) - danger) * Math.min(1, dt * 1.5);
       sound.work(sim.working ? Math.max(0.01, sim.effort) : 0);
       placeCamera(dt, false);
-      animate(dt, true);
+      animate(step, true);
       hear(dt);
       prompt(input);
 
       const hud = kit.hud;
       hud.objective(objective());
       hud.meter('pressure', 'Boiler pressure', sim.pressure);
+      hud.meter('lantern', 'Lantern fire', sim.lantern);
       hud.meter('grip', 'Grip', sim.grip);
+      const { old } = sim.pack;
+      hud.meter('old', 'Old Rime', old && old.state !== 'chase' ? old.health / sim.weather.oldHealth : null);
       hud.counter('lamps', 'Lamps', `${sim.lit} / 3`);
+      hud.counter('line', 'Far Harrow', `${(sim.toStation / 1000).toFixed(1)} km`);
       hud.counter('score', 'Score', String(Math.floor(sim.score)));
       drawOverlay(hud.canvas, hud.layout(), { camera, sim, beams: sim.beams, hurt, reducedMotion: kit.reducedMotion, player });
       if (sim.ending) finish(sim.ending);
@@ -369,7 +527,12 @@ function setup(kit: Kit): Game {
         if (sim.ending !== 'arrived' && sim.ending !== 'dark') sim.s += sim.speed * dt;
         if (fell) sim.z += sim.speed * dt; else camYaw += dt * (kit.reducedMotion ? 0 : 0.1);
         placeCamera(dt, false);
+        if (sim.ending === 'arrived') {
+          cheer -= dt;
+          if (cheer <= 0) { cheer = kit.reducedMotion ? 1.6 : 0.55; effects.welcome(4 + Math.random() * 3, 2, sim.z - 12 + Math.random() * 24); }
+        }
       }
+      danger *= Math.max(0, 1 - dt);
       animate(dt, false);
       hear(dt);
       sound.work(0);
@@ -388,23 +551,30 @@ function setup(kit: Kit): Game {
           lampsLit: sim.lit,
           wagonCoupled: sim.wagonOn ? 1 : 0,
           roofPosition: Number(sim.z.toFixed(1)),
+          lanternFire: Number(sim.lantern.toFixed(3)),
+          flashCost: RULES.flashFire,
+          flashReach: RULES.flashReach,
+          wolvesNear: sim.pack.wolves.length,
+          owlsNear: sim.pack.owls.length,
+          storm: Number(sim.storm.toFixed(2)),
         },
       };
     },
   };
   // On the title two lamps still burn and the third is dark.
   sim.lamps = [0.8, 0, 0.9];
+  sim.lantern = 0.8;
   return game;
 }
 
 export const gameDefinition: GameDefinition = {
   title: 'Emberline',
   tagline: 'Keep the fire in. Bring the night train home.',
-  briefing: 'You drive the night train across a frozen plateau. Shovel coal to hold the boiler pressure, run the roofs to relight three signal lamps, and uncouple the burning wagon before the bridge. Reach Far Harrow with all three lamps lit.',
+  briefing: 'You drive the night train across a frozen plateau. Shovel coal to hold the boiler pressure, carry fire along the roofs to three signal lamps, and uncouple the burning wagon before the bridge. Wolves and owls of frost hunt the light. Reach Far Harrow with all three lamps lit.',
   theme: { accent: '#ffb24a', ink: '#f6ecd9', surface: '#0b1220' },
-  actions: { primary: 'Shovel', secondary: 'Duck', jump: 'Jump', use: 'Use' },
+  actions: { primary: 'Shovel', secondary: 'Duck', jump: 'Jump', use: 'Use', dash: 'Flash' },
   options: [
-    { id: 'weather', label: 'Weather', choices: [{ id: 'clear', label: 'Hard frost' }, { id: 'blizzard', label: 'Blizzard' }] },
+    { id: 'difficulty', label: 'Difficulty', choices: [{ id: 'clear', label: 'Clear night' }, { id: 'frost', label: 'Hard frost' }, { id: 'blizzard', label: 'Blizzard' }] },
   ],
   setup,
 };

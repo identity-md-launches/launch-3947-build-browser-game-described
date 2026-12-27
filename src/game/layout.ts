@@ -74,7 +74,7 @@ export function footing(x: number, z: number, wagonOn: boolean): number | null {
 // ---- the line --------------------------------------------------------------
 export const BRIDGE = 2700;
 export const BRIDGE_LENGTH = 190;
-export const STATION = 5700;
+export const STATION = 6400;
 /** The underside of every low beam over the line. */
 export const BEAM = 5.3;
 

@@ -69,6 +69,30 @@ export class Effects {
 
   struck(x: number, y: number, z: number): void { this.glow.burst(x, y + 1.6, z, 12, 4, 0.4, 0.1, 1.6, 1.2, 0.8); }
 
+  /** A thing of frost broken: splinters of ice, and the snow it was made of. */
+  shattered(x: number, y: number, z: number, big: boolean): void {
+    this.glow.burst(x, y + 0.6, z, big ? 90 : 34, big ? 9 : 6, 0.8, 0.1, 0.7, 1.5, 2.4, -9);
+    this.smoke.burst(x, y + 0.6, z, big ? 26 : 10, big ? 5 : 3, 0.8, big ? 0.8 : 0.5, 0.7, 0.82, 1, 0, 0.55);
+  }
+
+  /** The lantern thrown open. */
+  flashed(x: number, y: number, z: number): void {
+    for (let i = 0; i < 54; i += 1) {
+      const a = (i / 54) * Math.PI * 2;
+      const v = 9 + Math.random() * 6;
+      this.glow.emit({ x, y: y + 1.5, z, vx: Math.cos(a) * v, vy: spread(3), vz: Math.sin(a) * v, life: 0.5 + Math.random() * 0.4, size: 0.14, r: 2.6, g: 1.4, b: 0.4, drag: 2.2, lift: -2 });
+    }
+  }
+
+  /** Sparks drawn from the firebox, or from the burning wagon, into the lantern. */
+  drawn(fromX: number, fromY: number, fromZ: number, x: number, y: number, z: number): void {
+    const t = 0.35 + Math.random() * 0.15;
+    this.glow.emit({ x: fromX + spread(0.5), y: fromY + spread(0.4), z: fromZ, vx: (x - fromX) / t, vy: (y - fromY) / t, vz: (z - fromZ) / t, life: t, size: 0.11, r: 2.6, g: 1.2, b: 0.3 });
+  }
+
+  /** Everyone is home: the lamps throw up sparks. */
+  welcome(x: number, y: number, z: number): void { this.glow.burst(x, y + 2.4 + Math.random() * 3, z, 40, 6, 1.6, 0.14, 2.4, 1.2 + Math.random(), 0.4, -3); }
+
   scorched(x: number, y: number, z: number): void { this.glow.burst(x, y + 0.9, z, 26, 4, 0.7, 0.16, 2.6, 0.9, 0.2, 2); }
 
   cutLoose(): void {

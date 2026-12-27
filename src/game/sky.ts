@@ -19,6 +19,7 @@ const SKY_FRAGMENT = `
 uniform float uTime;
 uniform vec3 uFogColor;
 uniform vec3 uMoon;
+uniform float uStorm;
 varying vec3 vDir;
 float hash(vec3 p) { p = fract(p * vec3(443.897, 441.423, 437.195)); p += dot(p, p.yzx + 19.19); return fract((p.x + p.y) * p.z); }
 float wave(vec2 p) { return sin(p.x * 1.7 + sin(p.y * 1.3 + uTime * 0.11) * 1.6) * 0.5 + 0.5; }
@@ -44,6 +45,9 @@ void main() {
   float m = dot(d, uMoon);
   col += vec3(0.95, 0.97, 1.0) * smoothstep(0.99925, 0.99945, m) * 1.7;
   col += vec3(0.3, 0.4, 0.6) * (pow(max(0.0, m), 700.0) * 0.6 + pow(max(0.0, m), 24.0) * 0.13);
+  // A storm closes the sky from the horizon up.
+  vec3 murk = uFogColor * (1.05 - 0.35 * h) + vec3(0.04, 0.05, 0.075) * pow(max(0.0, m), 6.0);
+  col = mix(col, murk, uStorm * (1.0 - 0.35 * smoothstep(0.3, 1.0, h)));
   gl_FragColor = vec4(col, 1.0);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
@@ -80,12 +84,12 @@ void main() {
 export interface Sky {
   group: THREE.Group;
   /** wind is the sideways speed of the air, train the speed the train runs at. */
-  update(dt: number, time: number, camera: THREE.PerspectiveCamera, train: number, wind: number): void;
+  update(dt: number, time: number, camera: THREE.PerspectiveCamera, train: number, wind: number, storm: number): void;
 }
 
 export function buildSky(kit: Kit): Sky {
   const group = new THREE.Group();
-  const skyUniforms = { uTime: { value: 0 }, uFogColor: { value: FOG_COLOR.clone() }, uMoon: { value: MOON.clone() } };
+  const skyUniforms = { uTime: { value: 0 }, uFogColor: { value: FOG_COLOR.clone() }, uMoon: { value: MOON.clone() }, uStorm: { value: 0 } };
   const dome = new THREE.Mesh(new THREE.SphereGeometry(10, 48, 24), new THREE.ShaderMaterial({ vertexShader: SKY_VERTEX, fragmentShader: SKY_FRAGMENT, uniforms: skyUniforms, side: THREE.BackSide, depthWrite: false }));
   dome.frustumCulled = false;
   dome.renderOrder = -10;
@@ -157,13 +161,14 @@ export function buildSky(kit: Kit): Sky {
 
   return {
     group,
-    update(dt, time, camera, train, wind) {
+    update(dt, time, camera, train, wind, storm) {
+      skyUniforms.uStorm.value = Math.min(0.92, storm);
       skyUniforms.uTime.value = time;
       ranges.position.set(camera.position.x, 0, camera.position.z);
       snowUniforms.uSpeed.value.set(wind, -2.6, train);
       snowUniforms.uShift.value.addScaledVector(snowUniforms.uSpeed.value, dt);
       snowUniforms.uCentre.value.copy(camera.position);
-      snowUniforms.uAmount.value += ((Math.abs(wind) > 4 ? 1.5 : 0.75) - snowUniforms.uAmount.value) * Math.min(1, dt * 2);
+      snowUniforms.uAmount.value += ((Math.abs(wind) > 4 ? 1.5 : 0.75) + storm * 1.1 - snowUniforms.uAmount.value) * Math.min(1, dt * 2);
     },
   };
 }

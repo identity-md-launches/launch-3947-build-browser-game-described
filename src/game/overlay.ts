@@ -6,6 +6,7 @@
 import * as THREE from 'three';
 import type { HudLayout } from '../platform/kit/types';
 import { BEAM, BRIDGE, CARS, GUARD, LAMPS, STATION, TRAIN_END, type Beam } from './layout';
+import { PACK } from './pack';
 import { RULES, type Sim } from './sim';
 
 export interface OverlayState {
@@ -27,6 +28,7 @@ const PLATE = 'rgba(8, 13, 24, 0.72)';
 const FLAME = '#ffb24a';
 const FIRE = '#ff7a4a';
 const COLD = '#a9b7cf';
+const FROST = '#8fe0ff';
 const FACE = 'ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
 const SMALL = `600 12px ${FACE}`;
 const CALL = `800 20px ${FACE}`;
@@ -122,6 +124,28 @@ function drawStrip(ctx: CanvasRenderingContext2D, box: Box, state: OverlayState)
     const z = sim.s - beam.at;
     if (z > NOSE && z < TRAIN_END) ctx.fillRect(at(z) - 1, top - 11, 2.5, 20);
   }
+  // The pack: a pair of ears for a wolf, a wing mark for an owl.
+  ctx.fillStyle = FROST;
+  for (const wolf of sim.pack.wolves) {
+    if (wolf.state === 'flung') continue;
+    const x = at(Math.max(NOSE, Math.min(TRAIN_END, wolf.z)));
+    const y = wolf.state === 'chase' ? top + 13 : top;
+    const big = wolf.old ? 1.6 : 1;
+    ctx.beginPath();
+    ctx.moveTo(x - 5 * big, y - 7 * big); ctx.lineTo(x - 1.5 * big, y - 3 * big); ctx.lineTo(x + 1.5 * big, y - 3 * big); ctx.lineTo(x + 5 * big, y - 7 * big);
+    ctx.lineTo(x + 3.5 * big, y + 2); ctx.lineTo(x - 3.5 * big, y + 2);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.strokeStyle = FROST;
+  ctx.lineWidth = 2;
+  for (const owl of sim.pack.owls) {
+    if (owl.state === 'flung' || owl.z < NOSE || owl.z > TRAIN_END) continue;
+    const x = at(owl.z);
+    ctx.beginPath();
+    ctx.moveTo(x - 6, top - 14); ctx.quadraticCurveTo(x - 3, top - 17, x, top - 12); ctx.quadraticCurveTo(x + 3, top - 17, x + 6, top - 14);
+    ctx.stroke();
+  }
   // The player.
   const px = at(Math.min(TRAIN_END, sim.z));
   ctx.fillStyle = INK;
@@ -181,10 +205,16 @@ export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, state:
   const beam = sim.beamIn < 1.9 && !sim.sheltered && sim.y + RULES.standing > BEAM;
   const flare = (sim.flareWarn > 0 || sim.flare > 0) && sim.z > GUARD.z1 - 5;
   const gust = (sim.gustWarn > 0 || sim.gust > 0.15) && !sim.sheltered;
+  const wolf = sim.pack.wolves.find((w) => (w.state === 'crouch' || (w.state === 'spring' && !w.spent)) && Math.abs(w.z - sim.z) < 7);
+  const owl = sim.pack.owls.find((o) => o.state === 'dive' && !o.met);
   let words = '';
+  /** How much of the time to act is left, 0 to 1, or -1 for a call without a clock. */
+  let left = -1;
   let color = INK;
-  if (beam) { words = 'Duck: low beam'; color = '#ff9d8c'; }
-  else if (flare) { words = 'Duck: fire'; color = '#ffb27a'; }
+  if (beam) { words = 'Duck: low beam'; color = '#ff9d8c'; left = sim.beamIn / 1.9; }
+  else if (owl) { words = 'Duck or strike: owl'; color = FROST; left = 1 - owl.t / PACK.dive; }
+  else if (flare) { words = 'Duck: fire'; color = '#ffb27a'; if (sim.flareWarn > 0) left = sim.flareWarn / 1.1; }
+  else if (wolf) { words = 'Strike or jump: wolf'; color = FROST; left = wolf.state === 'crouch' ? 1 - wolf.t / sim.weather.crouch : 0; }
   else if (gust) {
     // Which way to push depends on which way the player looks along the train.
     camera.getWorldDirection(view);
@@ -202,7 +232,8 @@ export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, state:
     const box = { l: cx - wide / 2, t: cy - 18, r: cx + wide / 2, b: cy + 18 };
     plate(ctx, box);
     ctx.fillStyle = color;
-    if (beam && !sim.ducked) ctx.fillRect(box.l + 8, box.b - 5, (wide - 16) * Math.max(0, 1 - sim.beamIn / 1.9), 2.5);
+    // The bar runs out: act before it is gone.
+    if (left >= 0) ctx.fillRect(box.l + 8, box.b - 5, (wide - 16) * Math.max(0, Math.min(1, left)), 2.5);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(words, cx, cy);
@@ -212,14 +243,18 @@ export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, state:
   // Markers on the places to go.
   const markers: Array<{ x: number; y: number; z: number; color: string; name: string }> = [];
   // Only the nearest lamp that needs a hand: the strip above shows the rest.
-  const nearest = LAMPS.map((lamp, i) => ({ i, away: Math.abs(lamp.z - sim.z) + (sim.lamps[i] <= 0 ? 0 : 200) })).filter(({ i }) => sim.lamps[i] < 0.3).sort((a, b) => a.away - b.away);
+  const nearest = LAMPS.map((lamp, i) => ({ i, away: Math.abs(lamp.z - sim.z) + (sim.lamps[i] <= 0 ? 0 : 200) })).filter(({ i }) => sim.lamps[i] < 0.3 && !sim.pack.wolves.some((w) => w.state === 'smother' && w.lamp === i)).sort((a, b) => a.away - b.away);
   nearest.slice(0, 1).forEach(({ i }) => {
     const lamp = LAMPS[i];
     if (sim.lamps[i] <= 0) markers.push({ x: lamp.x, y: lamp.y + 1.75, z: lamp.z, color: FLAME, name: 'Lamp' });
     else markers.push({ x: lamp.x, y: lamp.y + 1.75, z: lamp.z, color: FIRE, name: 'Lamp low' });
   });
+  sim.pack.wolves.filter((w) => w.state === 'smother' || (w.old && w.state !== 'flung' && w.state !== 'chase')).slice(0, 2).forEach((w) => {
+    markers.push({ x: w.x, y: w.y + (w.old ? 2.3 : 1.7), z: w.z, color: FROST, name: w.state === 'smother' ? 'Lamp under attack' : 'Old Rime' });
+  });
   if (sim.wagonOn) markers.push({ x: -0.55, y: 5.7, z: GUARD.z1 - 0.3, color: FIRE, name: 'Coupling' });
   if (sim.pressure < 0.4) markers.push({ x: 0, y: 4.2, z: 2.2, color: sim.pressure < 0.25 ? FIRE : INK, name: 'Coal' });
+  else if (sim.lantern < RULES.lampFire && sim.lit < LAMPS.length && !sim.inCab) markers.push({ x: 0, y: 4.2, z: 2.2, color: FLAME, name: 'Fire' });
   ctx.font = SMALL;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -268,9 +303,9 @@ export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, state:
   }
 
   // The ring that fills while the player works.
-  if ((sim.work.kind === 'lamp' || sim.work.kind === 'lever') && sim.effort > 0) {
+  if ((sim.work.kind === 'lamp' || sim.work.kind === 'lever' || sim.filling) && sim.effort > 0) {
     const lamp = sim.work.kind === 'lamp' ? LAMPS[sim.work.lamp] : null;
-    view.set(lamp ? lamp.x : -0.5, 5.75, lamp ? lamp.z : GUARD.z1 - 0.4).project(camera);
+    if (sim.filling) view.set(0, 3.7, 1.6).project(camera); else view.set(lamp ? lamp.x : -0.5, 5.75, lamp ? lamp.z : GUARD.z1 - 0.4).project(camera);
     if (view.z < 1) {
       const x = Math.max(field.l + 24, Math.min(field.r - 24, w / 2 + view.x * (w / 2)));
       const y = Math.max(field.t + 24, Math.min(field.b - 24, h / 2 - view.y * (h / 2)));

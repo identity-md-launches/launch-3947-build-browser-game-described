@@ -13,10 +13,16 @@ export interface Pose {
   ducked: boolean;
   falling: boolean;
   stunned: boolean;
-  working: 'none' | 'lamp' | 'lever';
+  working: 'none' | 'lamp' | 'lever' | 'fire';
   /** 0 to 1 through one swing of the shovel, or 0. */
   swing: number;
   inCab: boolean;
+  /** 0 to 1 through one blow of the shovel on the roofs, or 0. */
+  blow: number;
+  /** 1 as the lantern is thrown open, falling to 0. */
+  flash: number;
+  /** Fire in the lantern, 0 to 1. */
+  fire: number;
   /** Wind across the player, -1 to 1 in the scene's x, and the train's own wind. */
   gust: number;
   facing: number;
@@ -100,7 +106,8 @@ export function buildEngineer(m: Materials): Engineer {
   // Hand lantern on the belt.
   const lantern = part(hips, -0.3, 0.1, 0.08);
   new Welder().add(m.brass, new THREE.CylinderGeometry(0.055, 0.065, 0.03, 12), 0, -0.2, 0).add(m.brass, new THREE.ConeGeometry(0.065, 0.06, 12), 0, -0.03, 0).add(m.brass, new THREE.TorusGeometry(0.04, 0.008, 6, 12), 0, 0.02, 0).weld(lantern);
-  const wick = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.13, 12), new THREE.MeshStandardMaterial({ color: 0x40260c, emissive: 0xffa545, emissiveIntensity: 5 }));
+  const flame = new THREE.MeshStandardMaterial({ color: 0x40260c, emissive: 0xffa545, emissiveIntensity: 5 });
+  const wick = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.13, 12), flame);
   wick.position.y = -0.12;
   lantern.add(wick);
 
@@ -120,6 +127,7 @@ export function buildEngineer(m: Materials): Engineer {
   let crouch = 0;
   let lean = 0;
   let air = 0;
+  let raised = 0;
   const ease = (from: number, to: number, dt: number, rate: number) => from + (to - from) * (1 - Math.exp(-dt * rate));
 
   return {
@@ -150,7 +158,15 @@ export function buildEngineer(m: Materials): Engineer {
         leg.top.rotation.x = -s * 0.95 * run - crouch * 1.45 - air * (side > 0 ? 0.9 : -0.25);
         leg.mid.rotation.x = Math.max(0, Math.cos(stride) * side) * 1.25 * run + 0.12 * run + crouch * 2.1 + air * (side > 0 ? 1.1 : 0.7);
       });
+      raised = ease(raised, p.flash > 0.25 ? 1 : 0, dt, p.flash > 0.25 ? 30 : 9);
       const swinging = p.swing > 0;
+      if (p.blow > 0) {
+        // Wound up to the right, thrown round to the left, the whole body behind it.
+        const q = p.blow;
+        torso.rotation.y = q < 0.22 ? -(q / 0.22) * 1.2 : -1.2 + Math.min(1, (q - 0.22) / 0.42) * 2.6;
+        torso.rotation.x += 0.22;
+        body.rotation.z += Math.sin(q * Math.PI) * 0.12;
+      }
       arms.forEach((arm, i) => {
         const side = i === 0 ? 1 : -1;
         const s = Math.sin(stride) * side;
@@ -158,13 +174,17 @@ export function buildEngineer(m: Materials): Engineer {
         let out = side * -(0.1 + air * 0.75);
         let bend = -0.35 - run * 0.95 - crouch * 0.5;
         if (p.working === 'lamp') { up = i === 1 ? -1.35 + Math.sin(p.time * 11) * 0.09 : -0.95; bend = -0.45; out = side * 0.1; }
+        if (p.working === 'fire') { up = i === 0 ? -1.15 + Math.sin(p.time * 7) * 0.05 : -0.5; bend = -0.35; out = side * 0.12; }
         if (p.working === 'lever') { const heave = Math.sin(p.time * 6) * 0.25; up = -0.95 + heave; bend = -0.5 - heave; out = side * 0.18; }
-        if (swinging || p.inCab) { up = -0.75 - (swinging ? Math.sin(p.swing * Math.PI) * 0.45 : 0) + (i === 1 ? 0.22 : 0); bend = -0.75; out = side * 0.22; }
+        if (p.blow > 0) { up = -1.15; bend = -0.25; out = side * 0.05; }
+        if (raised > 0.05 && i === 0) { up = -2.7; bend = -0.15; out = 0.1; }
+        if (swinging || (p.inCab && p.working !== 'fire')) { up = -0.75 - (swinging ? Math.sin(p.swing * Math.PI) * 0.45 : 0) + (i === 1 ? 0.22 : 0); bend = -0.75; out = side * 0.22; }
         arm.top.rotation.x = ease(arm.top.rotation.x, up, dt, 20);
         arm.top.rotation.z = ease(arm.top.rotation.z, out, dt, 20);
         arm.mid.rotation.x = ease(arm.mid.rotation.x, bend, dt, 20);
       });
-      if (p.inCab) {
+      if (p.inCab && p.working !== 'fire') {
+        shovel.scale.setScalar(1);
         // Draw back towards the coal, then thrust at the fire.
         const q = p.swing;
         const thrust = swinging ? (q < 0.45 ? -Math.sin((q / 0.45) * Math.PI) * 0.3 : Math.sin(((q - 0.45) / 0.55) * Math.PI) * 0.45) : 0;
@@ -173,7 +193,13 @@ export function buildEngineer(m: Materials): Engineer {
         torso.rotation.y = swinging && q < 0.45 ? Math.sin((q / 0.45) * Math.PI) * 0.75 : 0;
         torso.rotation.x += thrust > 0 ? thrust * 0.6 : 0;
         load.visible = swinging && q > 0.2 && q < 0.62;
+      } else if (p.blow > 0) {
+        shovel.position.set(0, 0.4, 0.3);
+        shovel.rotation.set(-0.42, 0, 0.9);
+        shovel.scale.setScalar(1.15);
+        load.visible = false;
       } else {
+        shovel.scale.setScalar(1);
         shovel.position.set(0.22, 0.72, -0.27);
         shovel.rotation.set(Math.PI / 2 + 0.05, 0.5, 0);
         load.visible = false;
@@ -185,6 +211,10 @@ export function buildEngineer(m: Materials): Engineer {
       });
       lantern.rotation.x = Math.sin(stride) * 0.35 * run - torso.rotation.x * 0.2;
       lantern.rotation.z = Math.sin(p.time * 3) * 0.07;
+      // Out of the belt and up when it is thrown open, or held to the fire.
+      const held = p.working === 'fire' ? 0.75 : 0;
+      lantern.position.set(-0.3 + held * 0.1, 0.1 + raised * 1.15 + held * 0.45, 0.08 + raised * 0.12 + held * 0.62);
+      flame.emissiveIntensity = p.fire < 0.02 ? 0.1 : 1.4 + p.fire * 4.6 + p.flash * 9;
     },
   };
 }

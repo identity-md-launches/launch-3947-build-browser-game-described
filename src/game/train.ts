@@ -313,7 +313,8 @@ export function buildTrain(kit: Kit, m: Materials): Train {
   group.add(beam);
   const wagonLight = new THREE.PointLight(0xff6a20, 120, 26, 1.6);
   wagonLight.position.set(0, 5.2, WAGON.z0 + 3);
-  wagonGroup.add(wagonLight);
+  // Not inside the wagon's group: a light that comes and goes makes every surface build its shader again.
+  group.add(wagonLight);
   const wagonHalo = halo(0xff5a18, 9, 0, 4.4, WAGON.z0 + 4, wagonGroup);
 
   // ---- the three signal lamps ----------------------------------------------
@@ -393,6 +394,7 @@ export function buildTrain(kit: Kit, m: Materials): Train {
       funnelLight.intensity = (6 + heat * 26) * flicker;
       const blaze = 1 + v.flare * 1.1 + v.flareWarn * 0.5;
       const far = Math.max(0, 1 - train.adrift / 300);
+      wagonLight.position.z = WAGON.z0 + 3 + train.adrift;
       wagonLight.intensity = 110 * flicker * blaze * far;
       wagonHalo.material.opacity = Math.min(1, 0.5 * flicker * blaze);
       embers.emissiveIntensity = 1.4 * flicker * blaze;
