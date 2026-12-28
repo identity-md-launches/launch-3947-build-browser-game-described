@@ -341,6 +341,16 @@ export function buildTrain(kit: Kit, m: Materials): Train {
   });
 
   for (const spill of spills) { spill.renderOrder = 2; group.add(spill); }
+  // The dark under each vehicle, whatever the moon is doing.
+  const beneath = (z0: number, z1: number, parent: THREE.Object3D) => {
+    const patch = new THREE.Mesh(new THREE.PlaneGeometry(5.6, (z1 - z0) * 1.35).rotateX(-Math.PI / 2), m.shade);
+    patch.position.set(0, 0.06, (z0 + z1) / 2);
+    patch.renderOrder = 1;
+    parent.add(patch);
+  };
+  beneath(-10.5, 0, group);
+  beneath(0, TENDER_END, group);
+  for (const car of CARS) beneath(car.z0, car.z1, car.kind === 'burning' ? wagonGroup : group);
 
   const train: Train = {
     group,

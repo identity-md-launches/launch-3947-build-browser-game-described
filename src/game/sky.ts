@@ -2,7 +2,8 @@
 // snow that drives past the train.
 import * as THREE from 'three';
 import type { Kit } from '../platform/kit/types';
-import { makeRng, noise2 } from './noise';
+import type { Materials } from './materials';
+import { makeRng, noise2, smooth } from './noise';
 
 export const FOG_COLOR = new THREE.Color(0x1a2740);
 export const MOON = new THREE.Vector3(-0.52, 0.6, -0.61).normalize();
@@ -87,7 +88,7 @@ export interface Sky {
   update(dt: number, time: number, camera: THREE.PerspectiveCamera, train: number, wind: number, storm: number): void;
 }
 
-export function buildSky(kit: Kit): Sky {
+export function buildSky(kit: Kit, m: Materials): Sky {
   const group = new THREE.Group();
   const skyUniforms = { uTime: { value: 0 }, uFogColor: { value: FOG_COLOR.clone() }, uMoon: { value: MOON.clone() }, uStorm: { value: 0 } };
   const dome = new THREE.Mesh(new THREE.SphereGeometry(10, 48, 24), new THREE.ShaderMaterial({ vertexShader: SKY_VERTEX, fragmentShader: SKY_FRAGMENT, uniforms: skyUniforms, side: THREE.BackSide, depthWrite: false }));
@@ -97,12 +98,14 @@ export function buildSky(kit: Kit): Sky {
 
   // Two rows of mountains, paler with distance, snow on the upper slopes.
   const ranges = new THREE.Group();
+  const slopes: Array<{ material: THREE.MeshStandardMaterial; color: THREE.Color; haze: THREE.Color }> = [];
   const row = (radius: number, height: number, rough: number, tone: number, seed: number) => {
     const n = 180;
     const places: number[] = [];
     const colors: number[] = [];
+    const uvs: number[] = [];
     const index: number[] = [];
-    const levels = 5;
+    const levels = 7;
     for (let i = 0; i <= n; i += 1) {
       const a = (i / n) * Math.PI * 2;
       const wrap = Math.cos(a) * rough;
@@ -112,9 +115,12 @@ export function buildSky(kit: Kit): Sky {
         const t = k / levels;
         const r = radius * (1 - (1 - t) * 0.12) + (noise2(i * 0.7 + k * 3, seed + k) - 0.5) * radius * 0.05;
         places.push(Math.sin(a) * r, -26 + (peak + 26) * t, -Math.cos(a) * r);
-        const lit = 0.55 + 0.45 * noise2(i * 0.45 + k * 1.7, seed + k * 2.3);
-        const snow = (0.35 + 0.65 * t) * lit * tone;
-        colors.push(FOG_COLOR.r + snow * 0.06, FOG_COLOR.g + snow * 0.085, FOG_COLOR.b + snow * 0.13);
+        // Bare rock breaks through on the lower slopes; the tops are white.
+        const snow = Math.min(1, 0.16 + t * 0.6 + 0.5 * noise2(i * 0.45 + k * 1.7, seed + k * 2.3));
+        // The foot of the range is lost in the haze, which is the colour of the sky behind it.
+        const clear = smooth(0.05, 0.75, t);
+        colors.push((0.2 + 0.72 * snow) * clear, (0.23 + 0.72 * snow) * clear, (0.3 + 0.7 * snow) * clear);
+        uvs.push(i * 0.14, k * 0.3);
       }
     }
     for (let i = 0; i < n; i += 1) for (let k = 0; k < levels; k += 1) {
@@ -124,8 +130,15 @@ export function buildSky(kit: Kit): Sky {
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(places, 3));
     g.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
     g.setIndex(index);
-    const mesh = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, fog: false, side: THREE.DoubleSide }));
+    g.computeVertexNormals();
+    // Lit by the same moon, through miles of the same air: the haze is a colour of its own under the light.
+    const color = new THREE.Color(0.2, 0.23, 0.28).multiplyScalar(tone);
+    const haze = FOG_COLOR.clone().multiplyScalar(1.05);
+    const material = new THREE.MeshStandardMaterial({ vertexColors: true, map: m.rock.map, bumpMap: m.rock.bumpMap, bumpScale: 5, color, emissive: haze, roughness: 1, envMapIntensity: 0.3, fog: false, side: THREE.DoubleSide });
+    slopes.push({ material, color: color.clone(), haze: haze.clone() });
+    const mesh = new THREE.Mesh(g, material);
     mesh.frustumCulled = false;
     ranges.add(mesh);
   };
@@ -164,6 +177,8 @@ export function buildSky(kit: Kit): Sky {
     update(dt, time, camera, train, wind, storm) {
       skyUniforms.uStorm.value = Math.min(0.92, storm);
       skyUniforms.uTime.value = time;
+      // A storm takes the mountains first.
+      for (const slope of slopes) { slope.material.color.copy(slope.color).multiplyScalar(1 - Math.min(0.9, storm)); slope.material.emissive.copy(slope.haze).lerp(FOG_COLOR, Math.min(0.95, storm)); }
       ranges.position.set(camera.position.x, 0, camera.position.z);
       snowUniforms.uSpeed.value.set(wind, -2.6, train);
       snowUniforms.uShift.value.addScaledVector(snowUniforms.uSpeed.value, dt);

@@ -53,10 +53,14 @@ export function buildBeasts(kit: Kit, m: Materials, smoke: Particles, glowing: P
   };
 
   const makeWolf = (old: boolean): WolfView => {
-    const coat = frost(old ? 0xd6ecff : 0x9ec6ea, old ? 0x2c5a86 : 0x1d4468);
+    const coat = frost(old ? 0x7fb2dc : 0x426f9e, old ? 0x1c4a78 : 0x0e3052);
     const rand = makeRng(old ? 77 : 12);
     const root = new THREE.Group();
     root.scale.setScalar(old ? 1.55 : 1.08);
+    const patch = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 2).rotateX(-Math.PI / 2), m.shade);
+    patch.position.y = 0.03;
+    patch.renderOrder = 1;
+    root.add(patch);
     const body = part(root, 0, 0.62, 0);
     const b = new Welder();
     b.add(coat, new THREE.SphereGeometry(0.24, 12, 9), 0, 0.03, 0.3, 0, 0, 0, 0.86, 1.05, 1.25);
@@ -164,9 +168,9 @@ export function buildBeasts(kit: Kit, m: Materials, smoke: Particles, glowing: P
       leg.low.rotation.x = (leg.front ? -1 : 1) * Math.max(0, Math.cos(phase)) * 0.9 * moving + low * (leg.front ? 4.4 : -4.2) - reach * (leg.front ? -0.25 : 0.3);
     }
     if (wolf.state === 'flung') { v.spin += dt * 9; v.root.rotation.set(v.spin, wolf.facing, v.spin * 0.7); } else v.spin = 0;
-    v.coat.emissiveIntensity = 0.85 + wolf.struck * 7 + (wolf.state === 'crouch' ? 0.7 + Math.sin(time * 30) * 0.5 : 0);
-    v.shine.material.opacity = wolf.state === 'crouch' ? 1 : 0.5;
-    v.shine.scale.setScalar(wolf.state === 'crouch' ? 1.5 : 0.75);
+    v.coat.emissiveIntensity = 0.85 + wolf.struck * 7 + (wolf.state === 'crouch' ? 0.35 + Math.sin(time * 30) * 0.35 : 0);
+    v.shine.material.opacity = wolf.state === 'crouch' ? 0.75 : 0.45;
+    v.shine.scale.setScalar(wolf.state === 'crouch' ? 0.95 : 0.7);
     // Snow off the paws, and cold breath.
     if (onSnow && Math.random() < dt * 26) puff(wolf.x, v.root.position.y + 0.15, wolf.z + 0.4, (Math.random() - 0.5) * 2, 1.4, sim.speed * 0.6, 0.5, 0.35);
     else if (wolf.state === 'smother' && Math.random() < dt * 34) puff(wolf.x + Math.sin(wolf.facing) * 0.8 + (Math.random() - 0.5) * 0.4, wolf.y + 0.6 + Math.random() * 0.6, wolf.z + Math.cos(wolf.facing) * 0.8, (Math.random() - 0.5) * 1.4, 0.3, 1.2, 0.35, 0.6);
@@ -213,7 +217,7 @@ export function buildBeasts(kit: Kit, m: Materials, smoke: Particles, glowing: P
         if (!v) continue;
         poseWolf(v, wolf, dt, time, sim);
         const near = v.root.position.distanceTo(eye);
-        v.coat.opacity = Math.max(0.3, Math.min(1, (near - (wolf.old ? 3.4 : 2.2)) / 2.6));
+        v.coat.opacity = Math.max(0.3, Math.min(1, (near - (wolf.old ? 2.8 : 1.5)) / 1.8));
       }
       sim.pack.owls.forEach((owl, i) => { if (i < owls.length) poseOwl(owls[i], owl, dt, time); });
     },

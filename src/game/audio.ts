@@ -1,5 +1,6 @@
 // Every sound, made from oscillators and noise: the wind, the engine's beat and the rail joints in
-// time with the speed, the fire, a slow low chord, and an effect for each thing that happens.
+// time with the speed, the fire, an effect for each thing that happens, and a slow piece of music that
+// fills out as the lamps are lit: a few notes in the dark, the whole tune when all three burn.
 import type { Kit } from '../platform/kit/types';
 
 export type SoundName =
@@ -25,11 +26,14 @@ export interface SoundState {
   /** How pressed the player is by the pack, 0 to 1: brings in the drum. */
   danger: number;
   storm: number;
+  /** 0 to 1: how hard the brakes are on. */
+  brakes: number;
 }
 
 export interface Sound {
   update(dt: number, state: SoundState): void;
-  play(name: SoundName): void;
+  /** `side` is where it comes from, -1 on the left to 1 on the right. */
+  play(name: SoundName, side?: number): void;
   /** The tone that rises while work is being done. 0 stops it. */
   work(progress: number): void;
 }
@@ -38,12 +42,30 @@ const ROOT = 110;
 const note = (n: number): number => ROOT * Math.pow(2, n / 12);
 const CHORDS: number[][] = [[-12, 0, 3, 7], [-16, -4, 3, 8], [-14, -2, 2, 5], [-17, -5, 2, 7]];
 const HIGH: number[][] = [[12, 15, 19, 24], [8, 12, 15, 20], [10, 14, 17, 22], [7, 11, 14, 19]];
+const REST = -99;
+/** The tune, two bars to a chord, a note or a rest to each half second. */
+const TUNE: number[][] = [
+  [19, REST, REST, 24, REST, 22, 19, REST, 15, REST, REST, REST, 17, REST, 19, REST],
+  [20, REST, REST, 24, REST, 20, 17, REST, 15, REST, REST, 12, REST, REST, REST, REST],
+  [17, REST, REST, 22, REST, 20, 17, REST, 14, REST, REST, REST, 15, REST, 17, REST],
+  [19, REST, REST, 14, REST, REST, 11, REST, 14, REST, REST, REST, REST, REST, REST, REST],
+];
 
 export function createSound(kit: Kit): Sound {
   const { ctx, out } = kit.audio;
   const dry = ctx.createGain();
   dry.gain.value = 0.9;
-  dry.connect(out);
+  // A limiter last, so that a blow, a howl and a flare together do not crackle.
+  const limit = ctx.createDynamicsCompressor();
+  limit.threshold.value = -14;
+  limit.knee.value = 10;
+  limit.ratio.value = 8;
+  limit.attack.value = 0.004;
+  limit.release.value = 0.22;
+  limit.connect(out);
+  dry.connect(limit);
+  /** Where the effect now being made goes: straight out, or through a place to one side. */
+  let place: AudioNode = dry;
 
   const length = Math.floor(ctx.sampleRate * 2.2);
   const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
@@ -55,7 +77,7 @@ export function createSound(kit: Kit): Sound {
   reverb.buffer = impulse;
   const wet = ctx.createGain();
   wet.gain.value = 0.26;
-  reverb.connect(wet).connect(out);
+  reverb.connect(wet).connect(limit);
 
   const noise = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
   const grains = noise.getChannelData(0);
@@ -81,6 +103,7 @@ export function createSound(kit: Kit): Sound {
   const howl = bed('bandpass', 900, 5, true);
   const rumble = bed('lowpass', 95, 0.7, false);
   const roar = bed('bandpass', 520, 0.5, false);
+  const squeal = bed('bandpass', 2350, 22, true);
 
   const padFilter = ctx.createBiquadFilter();
   padFilter.type = 'lowpass';
@@ -115,7 +138,7 @@ export function createSound(kit: Kit): Sound {
     gain.gain.setValueAtTime(0.0001, at);
     gain.gain.exponentialRampToValueAtTime(peak, at + attack);
     gain.gain.exponentialRampToValueAtTime(0.0001, at + long);
-    osc.connect(gain).connect(dry);
+    osc.connect(gain).connect(place);
     if (echo) gain.connect(reverb);
     osc.start(at);
     osc.stop(at + long + 0.05);
@@ -133,7 +156,7 @@ export function createSound(kit: Kit): Sound {
     gain.gain.setValueAtTime(0.0001, at);
     gain.gain.exponentialRampToValueAtTime(peak, at + attack);
     gain.gain.exponentialRampToValueAtTime(0.0001, at + long);
-    node.connect(filter).connect(gain).connect(dry);
+    node.connect(filter).connect(gain).connect(place);
     if (echo) gain.connect(reverb);
     node.start(at, Math.random());
     node.stop(at + long + 0.05);
@@ -151,11 +174,13 @@ export function createSound(kit: Kit): Sound {
 
   let clock = 0;
   let chord = 0;
-  let chordAt = 0;
   let chuffAt = 0;
   let beat = 0;
   let jointAt = 0;
-  let pluckAt = 0;
+  let noteAt = 0;
+  let step = 0;
+  let alarmAt = 0;
+  let cheerAt = 0;
   let crackleAt = 0;
   let drumAt = 0;
   let drum = 0;
@@ -172,7 +197,7 @@ export function createSound(kit: Kit): Sound {
       gain.gain.exponentialRampToValueAtTime(peak * level, at + long * 0.2);
       gain.gain.exponentialRampToValueAtTime(0.0001, at + long);
       osc.connect(gain).connect(reverb);
-      gain.connect(dry);
+      gain.connect(place);
       osc.start(at);
       osc.stop(at + long + 0.05);
     }
@@ -191,15 +216,12 @@ export function createSound(kit: Kit): Sound {
       roar.gain.gain.setTargetAtTime(Math.max(s.cab * 0.09 * (0.4 + s.pressure), s.fire * 0.24), now, 0.3);
       padFilter.frequency.setTargetAtTime(300 + s.hope * 900, now, 1);
       padGain.gain.setTargetAtTime(0.028 + s.hope * 0.016, now, 1.2);
-      if (now >= chordAt) {
-        chordAt = now + 8;
-        chord = (chord + 1) % CHORDS.length;
-        voices.forEach((pair, i) => pair.forEach((osc) => osc.frequency.setTargetAtTime(note(CHORDS[chord][i]), now, 1.2)));
-      }
+      squeal.filter.frequency.setTargetAtTime(2100 + Math.sin(clock * 7) * 160 + s.speed * 40, now, 0.1);
+      squeal.gain.gain.setTargetAtTime(s.brakes * 0.5, now, 0.35);
       // After a pause the clock has run on: begin again from now.
       if (chuffAt < now - 0.5) chuffAt = now;
       if (jointAt < now - 0.5) jointAt = now;
-      if (pluckAt < now - 1) pluckAt = now;
+      if (noteAt < now - 1) noteAt = now;
       if (crackleAt < now - 0.5) crackleAt = now;
       if (s.speed > 0.6) {
         while (chuffAt < now + 0.12) {
@@ -218,13 +240,34 @@ export function createSound(kit: Kit): Sound {
         chuffAt = now + 0.1;
         jointAt = now + 0.1;
       }
-      while (pluckAt < now + 0.15) {
-        if (Math.random() < 0.1 + s.hope * 0.55) {
-          const n = note(HIGH[chord][Math.floor(Math.random() * 4)]);
-          tone('triangle', n, n, pluckAt, 1.7, 0.03, true);
+      while (noteAt < now + 0.15) {
+        const at = step % 16;
+        if (at === 0) {
+          chord = (step / 16) % CHORDS.length;
+          voices.forEach((pair, i) => pair.forEach((osc) => osc.frequency.setTargetAtTime(note(CHORDS[chord][i]), noteAt, 0.9)));
         }
-        pluckAt += 0.5;
+        // In the dark only the first note of each bar is left of the tune. The pack drives it away altogether.
+        const calm = 1 - Math.min(1, s.danger * 1.3);
+        const heard = s.hope > 0.9 || (s.hope > 0.5 && at % 8 < 6) || (s.hope > 0.2 && at % 8 === 0) || at === 0;
+        const n = TUNE[chord][at];
+        if (n !== REST && heard && calm > 0.1) {
+          tone('triangle', note(n), note(n), noteAt, 2.1, 0.052 * calm, true, 0.03);
+          tone('sine', note(n + 12), note(n + 12), noteAt, 0.9, 0.014 * calm, true, 0.004);
+        } else if (Math.random() < 0.08 + s.hope * 0.2) {
+          const soft = note(HIGH[chord][Math.floor(Math.random() * 4)]);
+          tone('sine', soft, soft, noteAt, 1.7, 0.022, true, 0.02);
+        }
+        if (at % 4 === 0 && s.hope > 0.5) { const low = note(CHORDS[chord][at % 8 === 0 ? 0 : 1] - (at % 8 === 0 ? 0 : 12)); tone('sine', low, low, noteAt, 1.6, 0.1 * s.hope, false, 0.04); }
+        step += 1;
+        noteAt += 0.5;
       }
+      // The gauge rings while the pressure is failing.
+      if (alarmAt < now) {
+        alarmAt = now + 0.55 + s.pressure * 3;
+        if (s.pressure < 0.24 && s.speed > 1) { tone('sine', 1180, 1180, now, 0.5, 0.05, true, 0.002); tone('sine', 1770, 1770, now, 0.25, 0.02, true, 0.002); }
+      }
+      // Voices on the platform, while they last.
+      if (cheerAt > now && Math.random() < dt * 16) hush('bandpass', 520 + Math.random() * 900, 480 + Math.random() * 700, now, 0.35 + Math.random() * 0.5, 0.1, true, 0.09, 7);
       // The drum of a chase: comes in with the pack and quickens as it closes.
       if (drumAt < now - 0.5) drumAt = now;
       while (drumAt < now + 0.12) {
@@ -248,8 +291,14 @@ export function createSound(kit: Kit): Sound {
       workGain.gain.setTargetAtTime(progress > 0 ? 0.05 : 0, now, 0.04);
       workTone.frequency.setTargetAtTime(note(12) * (1 + progress), now, 0.05);
     },
-    play(name) {
+    play(name, side = 0) {
       const now = ctx.currentTime + 0.004;
+      if (Math.abs(side) > 0.05) {
+        const pan = ctx.createStereoPanner();
+        pan.pan.value = Math.max(-0.85, Math.min(0.85, side));
+        pan.connect(dry);
+        place = pan;
+      } else place = dry;
       switch (name) {
         case 'scoop': hush('bandpass', 1400, 3200, now, 0.2, 0.16, false, 0.03, 1.2); break;
         case 'fed':
@@ -344,10 +393,13 @@ export function createSound(kit: Kit): Sound {
           break;
         case 'win':
           whistle(now, 1);
+          cheerAt = now + 7;
+          for (const at of [0.2, 0.75, 1.3]) clang(now + at, 740, 0.1, 1.1);
           [0, 4, 7, 12, 16, 19, 24].forEach((n, i) => tone('triangle', note(n), note(n), now + 0.4 + i * 0.16, 2.6, 0.12, true));
           break;
         case 'lose': [7, 3, 0, -5].forEach((n, i) => tone('triangle', note(n), note(n - 0.4), now + i * 0.32, 1.7, 0.15, true, 0.03)); break;
       }
+      place = dry;
     },
   };
 }

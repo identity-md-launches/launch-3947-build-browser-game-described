@@ -240,6 +240,30 @@ export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, state:
     taken.push({ l: box.l - 6, t: box.t - 6, r: box.r + 6, b: box.b + 6 });
   }
 
+  // The ring that fills while the player works.
+  if ((sim.work.kind === 'lamp' || sim.work.kind === 'lever' || sim.filling) && sim.effort > 0) {
+    const lamp = sim.work.kind === 'lamp' ? LAMPS[sim.work.lamp] : null;
+    if (sim.filling) view.set(0, 3.7, 1.6).project(camera); else view.set(lamp ? lamp.x : -0.5, 5.75, lamp ? lamp.z : GUARD.z1 - 0.4).project(camera);
+    if (view.z < 1) {
+      const x = Math.max(field.l + 24, Math.min(field.r - 24, w / 2 + view.x * (w / 2)));
+      let y = Math.max(field.t + 24, Math.min(field.b - 24, h / 2 - view.y * (h / 2)));
+      // A call comes first: the ring steps down from under it.
+      const call = taken[0];
+      if (call && x + 24 > call.l && x - 24 < call.r && y + 24 > call.t && y - 24 < call.b) y = Math.min(field.b - 24, call.b + 26);
+      taken.push({ l: x - 24, t: y - 24, r: x + 24, b: y + 24 });
+      ctx.lineWidth = 6;
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = 'rgba(8, 13, 24, 0.8)';
+      ctx.beginPath();
+      ctx.arc(x, y, 19, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = FLAME;
+      ctx.beginPath();
+      ctx.arc(x, y, 19, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, sim.effort));
+      ctx.stroke();
+    }
+  }
+
   // Markers on the places to go.
   const markers: Array<{ x: number; y: number; z: number; color: string; name: string }> = [];
   // Only the nearest lamp that needs a hand: the strip above shows the rest.
@@ -300,25 +324,5 @@ export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, state:
     plate(ctx, { l: x - half, t: y + 9, r: x + half, b: y + 25 });
     ctx.fillStyle = INK;
     ctx.fillText(label, x, y + 17.5);
-  }
-
-  // The ring that fills while the player works.
-  if ((sim.work.kind === 'lamp' || sim.work.kind === 'lever' || sim.filling) && sim.effort > 0) {
-    const lamp = sim.work.kind === 'lamp' ? LAMPS[sim.work.lamp] : null;
-    if (sim.filling) view.set(0, 3.7, 1.6).project(camera); else view.set(lamp ? lamp.x : -0.5, 5.75, lamp ? lamp.z : GUARD.z1 - 0.4).project(camera);
-    if (view.z < 1) {
-      const x = Math.max(field.l + 24, Math.min(field.r - 24, w / 2 + view.x * (w / 2)));
-      const y = Math.max(field.t + 24, Math.min(field.b - 24, h / 2 - view.y * (h / 2)));
-      ctx.lineWidth = 6;
-      ctx.lineCap = 'round';
-      ctx.strokeStyle = 'rgba(8, 13, 24, 0.8)';
-      ctx.beginPath();
-      ctx.arc(x, y, 19, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.strokeStyle = FLAME;
-      ctx.beginPath();
-      ctx.arc(x, y, 19, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, sim.effort));
-      ctx.stroke();
-    }
   }
 }

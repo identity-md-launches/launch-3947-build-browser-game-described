@@ -6,7 +6,9 @@ import { Welder } from './build';
 import { BEAM, BRIDGE, BRIDGE_LENGTH, STATION, TRAIN_END, type Beam, type BeamKind } from './layout';
 import type { Materials } from './materials';
 import { makeRng, noise2, smooth } from './noise';
-import { boardTexture, glowTexture } from './textures';
+import { boardTexture, clockTexture, glowTexture, paneTexture } from './textures';
+import { MOON } from './sky';
+import { buildCrowd } from './crowd';
 
 export interface Terrain {
   group: THREE.Group;
@@ -36,7 +38,7 @@ export function ground(x: number, d: number): number {
   let h = side < 3 ? 0 : -0.95 * smooth(3, 6.2, side);
   const wild = smooth(7, 60, side);
   h += wild * ((noise2(x * 0.016 + 40, d * 0.011) - 0.32) * 24 + (noise2(x * 0.05, d * 0.05 + 7) - 0.5) * 5);
-  h += smooth(6, 14, side) * (noise2(x * 0.17 + 3, d * 0.17) - 0.5) * 1.1;
+  h += smooth(9, 19, side) * (noise2(x * 0.17 + 3, d * 0.17) - 0.5) * 1.1;
   // The platform stands on level ground.
   const flat = smooth(STATION - 230, STATION - 160, d) * (1 - smooth(20, 50, side));
   h += (-0.95 * smooth(3, 6.2, side) - h) * flat;
@@ -44,32 +46,51 @@ export function ground(x: number, d: number): number {
   return h - g * (58 + noise2(x * 0.04, d * 0.05) * 14);
 }
 
-interface Strip { index: number; mesh: THREE.Mesh; place: THREE.BufferAttribute; tint: THREE.BufferAttribute; face: THREE.BufferAttribute; uv: THREE.BufferAttribute; pines: THREE.InstancedMesh; rocks: THREE.InstancedMesh; poles: THREE.InstancedMesh; holder: THREE.Group }
+interface Strip { index: number; mesh: THREE.Mesh; place: THREE.BufferAttribute; tint: THREE.BufferAttribute; face: THREE.BufferAttribute; uv: THREE.BufferAttribute; pines: THREE.InstancedMesh; rocks: THREE.InstancedMesh; poles: THREE.InstancedMesh; shades: THREE.InstancedMesh; cabin: THREE.Group; holder: THREE.Group }
 
+/** A pine heavy with snow: tiers of drooping boughs, snow along the tops of them and dark green between. */
 function pineShape(): THREE.BufferGeometry {
-  // One shape with its colours in the points: a dark trunk, green tiers, snow along the upper faces.
-  const parts: Array<[THREE.BufferGeometry, number]> = [[new THREE.CylinderGeometry(0.14, 0.22, 1.6, 6).translate(0, 0.7, 0), 0]];
-  for (let i = 0; i < 5; i += 1) parts.push([new THREE.ConeGeometry(1.75 - i * 0.3, 1.75, 9, 2).rotateY(i * 0.9).translate(0, 1.9 + i * 1.02, 0), 1]);
+  const rand = makeRng(17);
   const places: number[] = [];
   const colors: number[] = [];
   const normals: number[] = [];
   const uvs: number[] = [];
-  for (const [geometry, leaf] of parts) {
-    const flat = geometry.toNonIndexed();
-    const p = flat.getAttribute('position');
-    const n = flat.getAttribute('normal');
-    const uv = flat.getAttribute('uv');
-    for (let i = 0; i < p.count; i += 1) {
-      // The same corner of two faces must move and be coloured alike.
-      const own = noise2(p.getX(i) * 9 + 31, p.getY(i) * 7 + p.getZ(i) * 11);
-      const droop = leaf ? (own - 0.5) * 0.22 : 0;
-      places.push(p.getX(i) + droop, p.getY(i) + droop, p.getZ(i) - droop);
-      normals.push(n.getX(i), n.getY(i), n.getZ(i));
-      uvs.push(uv.getX(i) * 3, uv.getY(i) * 2);
-      const high = uv.getY(i);
-      const snow = leaf ? Math.min(1, Math.max(0, high * 1.1 - 0.12 + own * 0.35)) : 0;
-      const base = leaf ? [0.05, 0.1, 0.085] : [0.1, 0.07, 0.05];
-      colors.push(base[0] + (0.66 - base[0]) * snow, base[1] + (0.75 - base[1]) * snow, base[2] + (0.88 - base[2]) * snow);
+  type Corner = { x: number; y: number; z: number; snow: number; up: number };
+  const point = (c: Corner, leaf: boolean) => {
+    const flat = Math.hypot(c.x, c.z) || 1;
+    const n = Math.hypot(1, c.up);
+    places.push(c.x, c.y, c.z);
+    normals.push(c.x / flat / n, c.up / n, c.z / flat / n);
+    uvs.push(Math.atan2(c.z, c.x) * 0.9, c.y * 0.45);
+    const base = leaf ? [0.026, 0.062, 0.05] : [0.09, 0.06, 0.042];
+    colors.push(base[0] + (0.72 - base[0]) * c.snow, base[1] + (0.8 - base[1]) * c.snow, base[2] + (0.92 - base[2]) * c.snow);
+  };
+  const face = (leaf: boolean, ...corners: Corner[]) => { for (const c of corners) point(c, leaf); };
+  const round = (i: number, sides: number, r: number, y: number, snow: number, up: number): Corner => ({ x: Math.cos((i / sides) * Math.PI * 2) * r, y, z: Math.sin((i / sides) * Math.PI * 2) * r, snow, up });
+  for (let i = 0; i < 6; i += 1) {
+    const [a, b, c, d] = [round(i, 6, 0.24, -0.6, 0, 0.1), round(i + 1, 6, 0.24, -0.6, 0, 0.1), round(i + 1, 6, 0.13, 1.9, 0, 0.1), round(i, 6, 0.13, 1.9, 0, 0.1)];
+    face(false, a, c, b, a, d, c);
+  }
+  const tiers = 7;
+  const spokes = 16;
+  for (let t = 0; t < tiers; t += 1) {
+    const wide = 1.95 * Math.pow(1 - t / (tiers + 0.7), 0.9);
+    const foot = 1.05 + t * 0.82;
+    const tall = 1.5 - t * 0.05;
+    const turn = t * 0.41;
+    const inner: Corner[] = [];
+    const outer: Corner[] = [];
+    for (let i = 0; i < spokes; i += 1) {
+      const bough = i % 2 === 0;
+      const long = wide * (bough ? 0.94 + rand() * 0.2 : 0.62 + rand() * 0.1);
+      inner.push(round(i + turn, spokes, wide * 0.46, foot + tall * (bough ? 0.5 : 0.4), bough ? 0.65 + rand() * 0.3 : 0.1 + rand() * 0.2, 1.1));
+      // The boughs hang under their load, and the ends stay green.
+      outer.push(round(i + turn, spokes, long, foot - (bough ? 0.3 * wide * (0.7 + rand() * 0.6) : -0.12), bough ? 0.12 + rand() * 0.4 : 0, bough ? 0.7 : 0.25));
+    }
+    const tip: Corner = { x: 0.001, y: foot + tall, z: 0, snow: t === tiers - 1 ? 1 : 0.35, up: 2 };
+    for (let i = 0; i < spokes; i += 1) {
+      const j = (i + 1) % spokes;
+      face(true, tip, inner[j], inner[i], inner[i], inner[j], outer[j], inner[i], outer[j], outer[i]);
     }
   }
   const out = new THREE.BufferGeometry();
@@ -80,12 +101,33 @@ function pineShape(): THREE.BufferGeometry {
   return out;
 }
 
+/** A trapper's cabin by the line, somebody home. */
+function cabinShape(m: Materials, pane: THREE.Material): THREE.Group {
+  const cabin = new THREE.Group();
+  const w = new Welder();
+  w.box(m.rock, 5.4, 2.2, 4.4, 0, -0.9, 0, 2);
+  for (let i = 0; i < 7; i += 1) {
+    const y = 0.42 + i * 0.36;
+    for (const s of [-1, 1]) w.bar(m.wood, 0.2, -2.75, y, s * 2, 2.75, y, s * 2, 7).bar(m.wood, 0.2, s * 2.5, y + 0.18, -2.25, s * 2.5, y + 0.18, 2.25, 7);
+  }
+  w.box(m.darkWood, 4.8, 2.5, 3.9, 0, 1.5, 0, 1.2);
+  for (const s of [-1, 1]) {
+    w.box(m.darkWood, 6.2, 0.12, 3, 0, 3.55, s * 1.22, 1.5, s * 0.62);
+    w.box(m.snow, 6.3, 0.3, 3, 0, 3.75, s * 1.22, 4, s * 0.62);
+    for (const x of [-1.4, 1.4]) w.box(pane, 0.95, 1.05, 0.08, x, 1.75, s * 2.18, 1);
+    w.box(pane, 0.08, 0.95, 0.9, s * 2.72, 1.75, 0, 1);
+  }
+  w.box(m.darkWood, 0.95, 1.8, 0.1, 0, 1.15, 2.2, 1).box(m.rock, 0.8, 2.6, 0.8, 1.6, 4.3, 0.5, 1).box(m.snow, 0.9, 0.16, 0.9, 1.6, 5.65, 0.5, 2);
+  w.weld(cabin, false);
+  return cabin;
+}
+
 export function buildTerrain(kit: Kit, m: Materials): Terrain {
   const group = new THREE.Group();
   const glow = glowTexture(kit);
   const land = m.snow.clone();
   land.vertexColors = true;
-  const pineMaterial = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, bumpMap: m.snow.bumpMap, bumpScale: 1.6 });
+  const pineMaterial = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, map: m.snow.map, bumpMap: m.snow.bumpMap, bumpScale: 2.4, side: THREE.DoubleSide });
   const pine = pineShape();
   const rockShape = new THREE.IcosahedronGeometry(1, 1);
   const rp = rockShape.getAttribute('position');
@@ -96,7 +138,19 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
   rockShape.computeVertexNormals();
   const pole = new Welder().bar(m.darkWood, 0.11, 0, -1.2, 0, 0, 6.6, 0, 7).box(m.darkWood, 1.7, 0.1, 0.1, 0, 6.1, 0).box(m.darkWood, 1.3, 0.1, 0.1, 0, 5.6, 0)
     .bar(m.darkWood, 0.04, -0.75, 6.1, 0, -0.75, 6.3, 0).bar(m.darkWood, 0.04, 0.75, 6.1, 0, 0.75, 6.3, 0).one();
-  const wireMaterial = new THREE.LineBasicMaterial({ color: 0x0a0e16, transparent: true, opacity: 0.75 });
+  // Two wires, hung from pole to pole.
+  const strung = new Welder();
+  for (const off of [-0.75, 0.75]) for (let span = 0; span < 2; span += 1) for (let k = 0; k < 8; k += 1) {
+    const sag = (t: number) => 6.3 - 4 * t * (1 - t) * 0.9;
+    strung.bar(m.iron, 0.018, -9.2 + off, sag(k / 8) - 0.95, -(span + k / 8) * 45, -9.2 + off, sag((k + 1) / 8) - 0.95, -(span + (k + 1) / 8) * 45, 3);
+  }
+  const wires = strung.one();
+  const paneMaterial = new THREE.MeshStandardMaterial({ map: paneTexture(kit), color: 0x6a4a2a, emissive: 0xffffff, emissiveMap: paneTexture(kit), emissiveIntensity: 1.15, roughness: 0.25 });
+  const cabinModel = cabinShape(m, paneMaterial);
+  // Shadows of what stands outside the reach of the moon's shadow map: a soft streak laid down the slope, away from the moon.
+  const shadeShape = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2).translate(0, 0, 0.34);
+  const shadeTurn = Math.atan2(-MOON.x, -MOON.z);
+  const shadeRun = Math.hypot(MOON.x, MOON.z) / MOON.y;
   const ahead = kit.quality === 'low' ? 330 : 510;
   const count = Math.ceil((ahead + BEHIND) / STRIP) + 1;
   const pinesEach = kit.quality === 'low' ? 34 : 72;
@@ -128,19 +182,21 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
     const poles = new THREE.InstancedMesh(pole, m.darkWood, 2);
     for (const set of [pines, rocks, poles]) { set.frustumCulled = false; holder.add(set); }
     poles.castShadow = true;
-    const wires: number[] = [];
-    for (const off of [-0.75, 0.75]) for (let span = 0; span < 2; span += 1) for (let k = 0; k < 8; k += 1) {
-      const sag = (t: number) => 6.3 - 4 * t * (1 - t) * 0.9;
-      wires.push(-9.2 + off, sag(k / 8) - 0.95, -(span + k / 8) * 45, -9.2 + off, sag((k + 1) / 8) - 0.95, -(span + (k + 1) / 8) * 45);
-    }
-    const wire = new THREE.LineSegments(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(wires, 3)), wireMaterial);
+    const shades = new THREE.InstancedMesh(shadeShape, m.shade, pinesEach + 14);
+    shades.frustumCulled = false;
+    shades.renderOrder = 1;
+    const cabin = cabinModel.clone();
+    holder.add(shades, cabin);
+    const wire = new THREE.Mesh(wires, m.iron);
     wire.frustumCulled = false;
     holder.add(mesh, wire);
     group.add(holder);
-    strips.push({ index: -9999, mesh, place, tint, face, uv, pines, rocks, poles, holder });
+    strips.push({ index: -9999, mesh, place, tint, face, uv, pines, rocks, poles, shades, cabin, holder });
   }
 
   const dummy = new THREE.Object3D();
+  const flat = new THREE.Object3D();
+  flat.rotation.order = 'YXZ';
   const normal = new THREE.Vector3();
   const fill = (strip: Strip, n: number) => {
     strip.index = n;
@@ -166,29 +222,69 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
     }
     place.needsUpdate = true; tint.needsUpdate = true; face.needsUpdate = true; uv.needsUpdate = true;
     const rand = makeRng(n * 7919 + 13);
+    let shaded = 0;
+    /** Height of the snow as it is drawn: between the points of the strip, not the finer shape they are taken from. */
+    const lie = (x: number, d: number): number => {
+      let c = 0;
+      while (c < cols - 2 && XS[c + 1] < x) c += 1;
+      const across = Math.min(1, Math.max(0, (x - XS[c]) / (XS[c + 1] - XS[c])));
+      const v = Math.min(ALONG - 0.001, Math.max(0, ((d - d0) / STRIP) * ALONG));
+      const r = Math.floor(v);
+      const near = place.getY(r * cols + c) * (1 - across) + place.getY(r * cols + c + 1) * across;
+      const far = place.getY((r + 1) * cols + c) * (1 - across) + place.getY((r + 1) * cols + c + 1) * across;
+      return near + (far - near) * (v - r);
+    };
+    /** Lays the shadow of something `tall` and `wide` standing at a place. */
+    const shadow = (x: number, d: number, tall: number, wide: number) => {
+      const long = tall * shadeRun;
+      const drop = lie(x + Math.sin(shadeTurn) * long * 0.7, d - Math.cos(shadeTurn) * long * 0.7) - lie(x, d);
+      flat.position.set(x, lie(x, d) + 0.16, -(d - d0));
+      flat.rotation.set(-Math.atan2(drop, long * 0.7), shadeTurn, 0);
+      flat.scale.set(wide, 1, long);
+      flat.updateMatrix();
+      strip.shades.setMatrixAt(shaded, flat.matrix);
+      shaded += 1;
+    };
+    // Now and then a cabin with a light in it, back from the line.
+    const at = d0 + 20 + rand() * 50;
+    const cabinX = (rand() < 0.5 ? -1 : 1) * (21 + rand() * 13);
+    const home = n > 1 && rand() < 0.42 && at < STATION - 320 && chasm(at - 30, cabinX) + chasm(at + 30, cabinX) < 0.01;
+    strip.cabin.visible = home;
+    if (home) {
+      strip.cabin.position.set(cabinX, lie(cabinX, at) + 0.25, -(at - d0));
+      strip.cabin.rotation.y = (rand() - 0.5) * 0.9 + (cabinX > 0 ? Math.PI / 2 : -Math.PI / 2);
+      shadow(cabinX, at, 4.4, 9);
+    }
+    let standing = 0;
     for (let i = 0; i < pinesEach; i += 1) {
       const side = rand() < 0.5 ? -1 : 1;
-      const far = 13 + Math.pow(rand(), 1.5) * 105;
+      const far = 14.5 + Math.pow(rand(), 1.4) * 104;
       const d = d0 + rand() * STRIP;
       const x = side * far;
       const wood = noise2(x * 0.02 + 70, d * 0.014 + 3);
       const open = chasm(d, x) > 0.02 || wood < 0.4 || (d > STATION - 180 && far < 46);
-      const size = open ? 0 : 0.75 + rand() * 1.15;
-      dummy.position.set(x, ground(x, d) - 0.25, -(d - d0));
-      dummy.rotation.set((rand() - 0.5) * 0.09, rand() * 6, (rand() - 0.5) * 0.09);
-      dummy.scale.set(size, size * (0.9 + rand() * 0.4), size);
+      const size = 0.75 + rand() * 1.15;
+      const [tiltX, spin, tiltZ, tall] = [(rand() - 0.5) * 0.09, rand() * 6, (rand() - 0.5) * 0.09, 0.9 + rand() * 0.4];
+      if (open || (home && Math.abs(x - cabinX) < 7 && Math.abs(d - at) < 7)) continue;
+      dummy.position.set(x, lie(x, d) - 0.1, -(d - d0));
+      dummy.rotation.set(tiltX, spin, tiltZ);
+      dummy.scale.set(size, size * tall, size);
       dummy.updateMatrix();
-      strip.pines.setMatrixAt(i, dummy.matrix);
+      strip.pines.setMatrixAt(standing, dummy.matrix);
+      standing += 1;
+      shadow(x, d, size * tall * 5.6, size * 4.4);
     }
+    strip.pines.count = standing;
     for (let i = 0; i < 12; i += 1) {
       const x = (rand() < 0.5 ? -1 : 1) * (10 + rand() * 40);
       const d = d0 + rand() * STRIP;
       const size = d > STATION - 180 && Math.abs(x) < 24 ? 0 : 0.5 + rand() * rand() * 3;
-      dummy.position.set(x, ground(x, d), -(d - d0));
+      dummy.position.set(x, lie(x, d), -(d - d0));
       dummy.rotation.set(rand() * 3, rand() * 6, 0);
       dummy.scale.setScalar(size);
       dummy.updateMatrix();
       strip.rocks.setMatrixAt(i, dummy.matrix);
+      if (size > 0) shadow(x, d, size * 1.3, size * 3.2);
     }
     for (let i = 0; i < 2; i += 1) {
       dummy.position.set(-9.2, -0.95, -i * 45);
@@ -197,6 +293,8 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
       dummy.updateMatrix();
       strip.poles.setMatrixAt(i, dummy.matrix);
     }
+    strip.shades.count = shaded;
+    strip.shades.instanceMatrix.needsUpdate = true;
     strip.pines.instanceMatrix.needsUpdate = true;
     strip.rocks.instanceMatrix.needsUpdate = true;
     strip.poles.instanceMatrix.needsUpdate = true;
@@ -303,10 +401,10 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
   p.box(m.green, 4.6, 0.16, 33, 8, 5.0, 39, 3, 0, 0, 0.08);
   p.box(m.snow, 4.7, 0.16, 33, 8, 5.14, 39, 5, 0, 0, 0.08);
   p.box(m.red, 4, 0.5, 0.5, 0, 1.15, -15).box(m.darkWood, 0.5, 2.4, 0.8, -1.2, 0.6, -15.4).box(m.darkWood, 0.5, 2.4, 0.8, 1.2, 0.6, -15.4);
-  const paneMaterial = new THREE.MeshStandardMaterial({ color: 0x3a2410, emissive: 0xffa448, emissiveIntensity: 0.85, roughness: 0.3 });
-  for (let i = 0; i < 9; i += 1) p.box(paneMaterial, 0.08, 1.9, 1.5, 9.97, 2.9, 23.5 + i * 3.6);
-  const clock = new THREE.MeshStandardMaterial({ color: 0xfff2d0, emissive: 0xffe4ae, emissiveIntensity: 1.6 });
-  p.add(clock, new THREE.CylinderGeometry(1.3, 1.3, 0.1, 28).rotateZ(Math.PI / 2), 10.26, 7.4, 16);
+  for (let i = 0; i < 9; i += 1) p.add(paneMaterial, new THREE.PlaneGeometry(1.5, 1.9).rotateY(-Math.PI / 2), 9.95, 2.9, 23.5 + i * 3.6).box(m.darkWood, 0.1, 0.12, 1.8, 9.92, 1.88, 23.5 + i * 3.6);
+  const dial = clockTexture(kit);
+  const clock = new THREE.MeshStandardMaterial({ map: dial, emissive: 0xffe4ae, emissiveMap: dial, emissiveIntensity: 1.1, roughness: 0.4 });
+  p.add(clock, new THREE.CircleGeometry(1.3, 28).rotateY(-Math.PI / 2), 10.24, 7.4, 16);
   p.add(m.brass, new THREE.TorusGeometry(1.32, 0.1, 8, 32).rotateY(Math.PI / 2), 10.2, 7.4, 16);
   p.box(m.iron, 0.06, 1, 0.1, 10.16, 7.8, 16).box(m.iron, 0.06, 0.1, 0.75, 10.16, 7.4, 16.3);
   const bulb = new THREE.MeshStandardMaterial({ color: 0x40280c, emissive: 0xffc070, emissiveIntensity: 5 });
@@ -314,17 +412,6 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
   for (const z of posts) {
     p.bar(m.iron, 0.07, 3.6, 1, z, 3.6, 4.6, z, 8).bar(m.iron, 0.045, 3.6, 4.5, z, 3.0, 4.75, z, 6);
     p.add(bulb, new THREE.SphereGeometry(0.17, 14, 10), 2.95, 4.55, z).add(m.iron, new THREE.ConeGeometry(0.33, 0.22, 14), 2.95, 4.8, z);
-  }
-  // People waiting, in coats.
-  const crowd = makeRng(5);
-  for (let i = 0; i < 16; i += 1) {
-    const z = 8 + crowd() * 100;
-    const x = 4.6 + crowd() * 2.6;
-    const coat = i % 3 === 0 ? m.red : i % 3 === 1 ? m.green : m.darkWood;
-    const tall = 0.9 + crowd() * 0.25;
-    p.add(coat, new THREE.CapsuleGeometry(0.24, 0.75, 4, 10), x, 1.08 + 0.62 * tall, z, 0, 0, 0, 1, tall, 0.8);
-    p.add(m.wood, new THREE.SphereGeometry(0.15, 12, 8), x, 1.08 + 1.38 * tall, z);
-    p.add(coat, new THREE.CylinderGeometry(0.17, 0.2, 0.12, 12), x, 1.08 + 1.5 * tall, z);
   }
   p.weld(station);
   const board = new THREE.Mesh(new THREE.PlaneGeometry(5.2, 1), new THREE.MeshStandardMaterial({ map: boardTexture(kit, 'FAR HARROW'), roughness: 0.6, emissive: 0xffffff, emissiveMap: boardTexture(kit, 'FAR HARROW'), emissiveIntensity: 0.35, side: THREE.DoubleSide }));
@@ -340,6 +427,8 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
     pool.position.set(5.6, 1.17, z);
     station.add(pool);
   }
+  const crowd = buildCrowd(m);
+  station.add(crowd.group);
   station.visible = false;
   group.add(station);
 
@@ -374,6 +463,7 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
       // The engine stops a little short of the buffers.
       station.position.z = s - STATION;
       station.visible = station.position.z > -ahead - 40;
+      if (station.visible) crowd.update(time, s >= STATION - 40);
       lampRed.emissiveIntensity = 3.5 + Math.sin(time * 8) * 2;
     },
   };

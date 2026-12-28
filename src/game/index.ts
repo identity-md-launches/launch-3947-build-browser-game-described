@@ -14,7 +14,8 @@ import { createSound } from './audio';
 import { Effects } from './effects';
 import { buildBeasts } from './beasts';
 import { buildEngineer } from './engineer';
-import { GUARD, LAMPS, STATION, WAGON } from './layout';
+import { guardPass } from './guard';
+import { footing, GUARD, LAMPS, STATION, WAGON } from './layout';
 import { makeMaterials, nightEnvironment } from './materials';
 import { levelOf, type Part } from './night';
 import { clamp, turnTo } from './noise';
@@ -28,6 +29,8 @@ import { buildTrain } from './train';
 
 const FOG = 0.0052;
 const CAMERA_DISTANCE = 6.4;
+/** Height of the view inside a snow shed: over the roofs of the train, under the beams. */
+const SHED_VIEW = 5;
 
 const ENDINGS: Record<Ending, { title: string; reason: string }> = {
   arrived: { title: 'The line is lit', reason: 'Three lamps burning, the fire left behind, and everyone aboard is safe at Far Harrow.' },
@@ -51,14 +54,17 @@ function setup(kit: Kit): Game {
   const materials = makeMaterials(kit);
   const terrain = buildTerrain(kit, materials);
   const train = buildTrain(kit, materials);
-  const sky = buildSky(kit);
+  const sky = buildSky(kit, materials);
   const engineer = buildEngineer(materials);
   const glow = new Particles(kit.quality === 'low' ? 700 : 2200, 'glow');
   const smoke = new Particles(kit.quality === 'low' ? 260 : 800, 'smoke');
   const effects = new Effects(glow, smoke, kit.quality === 'low' ? 0.45 : 1);
   const beasts = buildBeasts(kit, materials, smoke, glow);
   const strokes = buildStrokes(kit, materials, glow, smoke);
-  scene.add(beasts.group, strokes.group, terrain.group, train.group, sky.group, engineer.group, glow.points, smoke.points);
+  // The patch of dark under the engineer's feet: in a jump it shows where they will come down.
+  const patch = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 1.15).rotateX(-Math.PI / 2), materials.shade.clone());
+  patch.renderOrder = 1;
+  scene.add(patch, beasts.group, strokes.group, terrain.group, train.group, sky.group, engineer.group, glow.points, smoke.points);
 
   scene.add(new THREE.HemisphereLight(0x6f8fc4, 0x2a3448, 0.6));
   const moon = new THREE.DirectionalLight(0xa9c4ff, 1.65);
@@ -89,6 +95,7 @@ function setup(kit: Kit): Game {
   let hurt = 0;
   let stoked = 0;
   let footfall = 0;
+  let breathe = 0;
   let prompted = '';
   let device: InputState['device'] = 'keyboard';
   let freeze = 0;
@@ -104,6 +111,8 @@ function setup(kit: Kit): Game {
   let started = false;
   let done = false;
   let titleTurn = 0;
+  /** How far the view has come down to look along the inside of a snow shed, 0 to 1. */
+  let covered = 0;
   const focus = new THREE.Vector3(0, 2.9, 2.7);
   const wanted = new THREE.Vector3();
   const lanternAt = new THREE.Vector3();
@@ -126,6 +135,12 @@ function setup(kit: Kit): Game {
     camera.position.set(focus.x + Math.sin(camYaw) * flat, focus.y + Math.sin(camPitch) * distance, focus.z + Math.cos(camYaw) * flat);
     // Never through a roof.
     const low = Math.abs(camera.position.x) < 1.9 ? 4.75 : 1.2;
+    // A shed is over the train for two seconds: from above, its roof would hide the player just when they must duck.
+    const near = Math.min(focus.z, camera.position.z) - sim.speed * 0.45;
+    const back = Math.max(focus.z, camera.position.z) + 1;
+    const roofed = sim.beams.some((beam) => beam.kind === 'shed' && sim.s - beam.at + 4.6 > near && sim.s - beam.at - 4.6 < back);
+    covered = snap ? (roofed ? 1 : 0) : covered + ((roofed ? 1 : 0) - covered) * (1 - Math.exp(-dt * 9));
+    if (camera.position.y > SHED_VIEW) camera.position.y += (SHED_VIEW - camera.position.y) * covered;
     if (camera.position.y < low && !(sim.inCab && Math.abs(turnTo(0, camYaw)) < 1.2)) camera.position.y = low;
     if (shake > 0.001) {
       camera.position.x += (Math.random() - 0.5) * shake;
@@ -133,7 +148,7 @@ function setup(kit: Kit): Game {
       shake *= Math.max(0, 1 - dt * 6);
     }
     // Upright, the lower half belongs to the touch buttons: hold the player above them.
-    camera.lookAt(focus.x, focus.y + (camera.aspect < 0.8 ? -0.75 : 0.55), focus.z);
+    camera.lookAt(focus.x, focus.y + (camera.aspect < 0.8 ? -0.75 : 0.55) * (1 - covered * 0.7), focus.z);
     camera.updateMatrixWorld();
   };
 
@@ -169,6 +184,13 @@ function setup(kit: Kit): Game {
     }
   };
 
+  /** Where a thing on the train is heard from, -1 left to 1 right, as the view now stands. */
+  const side = (x: number, z: number): number => {
+    const dx = x - focus.x;
+    const dz = z - focus.z;
+    return (dx * Math.cos(camYaw) - dz * Math.sin(camYaw)) / (4 + Math.hypot(dx, dz));
+  };
+
   /** Shows and sounds one thing the rules report. */
   const show = (event: SimEvent) => {
     const { x, y, z } = sim;
@@ -199,7 +221,7 @@ function setup(kit: Kit): Game {
       case 'land': sound.play('land'); effects.landing(x, y, z); break;
       case 'mantle': sound.play('mantle'); kick(0.05); break;
       case 'caught': sound.play('mantle'); hurt = 0.6; kick(0.2); weigh(0.05, -2); tell('You caught the edge. Your grip will not take many of those.', 3, 2); break;
-      case 'gust': sound.play('gust'); kick(0.08); break;
+      case 'gust': sound.play('gust', -sim.gustSide * Math.cos(camYaw) * 0.6); kick(0.08); break;
       case 'dodged': sound.play('dodged'); kick(0.05); break;
       case 'beamhit':
         sound.play('beamhit');
@@ -222,7 +244,7 @@ function setup(kit: Kit): Game {
         tell('The fire caught you. Duck when it roars.', 3, 2);
         break;
       case 'uncoupled':
-        sound.play('uncoupled');
+        sound.play('uncoupled', side(0, GUARD.z1) * 0.5);
         kick(0.3);
         effects.cutLoose();
         weigh(0.08, 5);
@@ -252,7 +274,7 @@ function setup(kit: Kit): Game {
         break;
       case 'noflash': sound.play('noflash'); tell('The lantern is too low to flash.', 2, 2); break;
       case 'red': sound.play('red'); tell('In the red: faster, double score, but burning coal falls on the roofs.', 4.5, 2); break;
-      case 'coalfall': sound.play('coalfall'); break;
+      case 'coalfall': sound.play('coalfall', side(event.x, event.z)); break;
       case 'singed': sound.play('singed'); hurt = 0.5; kick(0.12); effects.scorched(x, y - 0.6, z); break;
       case 'bitten':
         sound.play('bitten');
@@ -282,15 +304,15 @@ function setup(kit: Kit): Game {
           if (!teach('wolf', `Rime wolves hunt the lamps. ${strikeKey()} to strike them off the roof.`, 5.5)) tell(event.what.wolves > 1 ? 'Wolves beside the train.' : 'A wolf beside the train.', 2.5);
         } else teach('owl', `Rime owls hunt your lantern. Duck under them, or ${strikeKey()} to strike and take their fire.`, 5.5);
         break;
-      case 'aboard': sound.play('aboard'); effects.landing(event.x, event.y, event.z); break;
+      case 'aboard': sound.play('aboard', side(event.x, event.z)); effects.landing(event.x, event.y, event.z); break;
       case 'oldaboard':
-        sound.play('oldaboard');
+        sound.play('oldaboard', side(event.x, event.z));
         kick(0.4);
         effects.shattered(event.x, event.y - 0.6, event.z, false);
         teach('flash', `${flashKey()} to flash the lantern: it staggers him, for a third of your fire.`, 4.5);
         break;
-      case 'crouch': sound.play('crouch'); strokes.pulse(event.x, event.y + 0.9, event.z, 0x7fdcff, 14); break;
-      case 'dive': sound.play('dive'); break;
+      case 'crouch': sound.play('crouch', side(event.x, event.z)); strokes.pulse(event.x, event.y + 1.2, event.z, 0x7fdcff, 5); break;
+      case 'dive': sound.play('dive', side(event.x, event.z)); break;
       case 'struck': {
         const { blow } = event;
         const big = blow.kind === 'oldgone';
@@ -341,7 +363,18 @@ function setup(kit: Kit): Game {
     if (Math.abs(punch) > 0.01) { punch *= Math.max(0, 1 - dt * 9); camera.fov = 58 + punch; camera.updateProjectionMatrix(); }
     if (sim.grounded && !sim.falling && pace > 0.25) {
       footfall += dt * (2.6 + pace * 9.5);
-      if (footfall > Math.PI) { footfall -= Math.PI; sound.play('step'); }
+      if (footfall > Math.PI) { footfall -= Math.PI; sound.play('step'); if (!sim.sheltered) effects.footfall(sim.x, sim.y, sim.z); }
+    }
+    // Breath on the cold air, quicker after a run.
+    breathe -= dt * (1 + pace);
+    if (breathe <= 0 && !sim.falling) { breathe = 2.3; if (playing) effects.breath(sim.x, sim.y + (sim.ducked ? 0.75 : 1.55), sim.z, Math.sin(sim.facing), Math.cos(sim.facing)); }
+    const floor = sim.falling ? null : footing(sim.x, sim.z, sim.wagonOn);
+    patch.visible = floor !== null;
+    if (floor !== null) {
+      const up = clamp((sim.y - floor) / 2.4, 0, 1);
+      patch.position.set(sim.x, floor + 0.035, sim.z);
+      patch.scale.setScalar(1 - up * 0.45);
+      patch.material.opacity = 0.8 - up * 0.35;
     }
     train.update(dt, clock, {
       speed: sim.speed, pressure: sim.pressure, lamps: sim.lamps, wagonOn: sim.wagonOn, flare: sim.flare, flareWarn: sim.flareWarn, stoked,
@@ -349,7 +382,8 @@ function setup(kit: Kit): Game {
     });
     terrain.update(sim.s, clock);
     sky.update(dt, clock, camera, sim.speed, 1.2 + sim.gust * sim.gustSide * 15 + sim.storm * 5 * sim.gustSide, sim.storm);
-    moon.target.position.set(0, 2, clamp(sim.z, -4, 96));
+    // Moved in steps, so the edges of the shadows hold still while the player runs.
+    moon.target.position.set(0, 2, Math.round(clamp(sim.z, -4, 96) / 4) * 4);
     moon.position.copy(moon.target.position).addScaledVector(MOON, 55);
     effects.run(dt, sim, train.adrift, started && sim.toStation < 170);
     kit.renderer.getDrawingBufferSize(size);
@@ -361,6 +395,7 @@ function setup(kit: Kit): Game {
     speed: sim.speed, pressure: sim.pressure, cab: clamp(1 - (sim.z - 2) / 40, 0, 1),
     fire: sim.wagonOn ? clamp(1 - (WAGON.z0 - sim.z) / 45, 0, 1) : clamp(0.6 - train.adrift / 90, 0, 1),
     gust: sim.sheltered ? sim.gust * 0.4 : sim.gust, hope: sim.lit / 3, bridge: terrain.gorge > 0.1, danger, storm: sim.storm,
+    brakes: started && sim.toStation < 230 && !done ? clamp(sim.speed / 16, 0, 1) * clamp((230 - sim.toStation) / 60, 0, 1) : 0,
   });
 
   const objective = (): string => {
@@ -429,6 +464,7 @@ function setup(kit: Kit): Game {
       const target = new THREE.WebGLRenderTarget(sized.x, sized.y, { type: THREE.HalfFloatType, samples: kit.quality === 'high' ? 4 : 0 });
       composer = new EffectComposer(renderer, target);
       composer.addPass(new RenderPass(scene, camera));
+      composer.addPass(guardPass());
       composer.addPass(new UnrealBloomPass(new THREE.Vector2(sized.x / 2, sized.y / 2), 0.55, 0.65, 1));
       composer.addPass(new OutputPass());
     }
@@ -570,7 +606,7 @@ function setup(kit: Kit): Game {
 export const gameDefinition: GameDefinition = {
   title: 'Emberline',
   tagline: 'Keep the fire in. Bring the night train home.',
-  briefing: 'You drive the night train across a frozen plateau. Shovel coal to hold the boiler pressure, carry fire along the roofs to three signal lamps, and uncouple the burning wagon before the bridge. Wolves and owls of frost hunt the light. Reach Far Harrow with all three lamps lit.',
+  briefing: 'Your night train is crossing a frozen plateau with its signal lamps blown out and its last wagon on fire. Keep coal on the boiler, carry fire along the roofs to all three lamps, and uncouple the wagon before the bridge. Reach Far Harrow with every lamp lit, and watch for the frost that hunts the light.',
   theme: { accent: '#ffb24a', ink: '#f6ecd9', surface: '#0b1220' },
   actions: { primary: 'Shovel', secondary: 'Duck', jump: 'Jump', use: 'Use', dash: 'Flash' },
   options: [

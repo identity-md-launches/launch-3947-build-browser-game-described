@@ -126,7 +126,7 @@ export class Sim implements Quarry {
   private rand: () => number;
   private coyote = 0;
   private jumpWanted = 0;
-  private gustIn = 16;
+  private gustIn = 22;
   private gustLeft = 0;
   private nextBeam = 0;
   private warnedBeam = -1;
@@ -280,7 +280,9 @@ export class Sim implements Quarry {
       const edge = footing(this.x + Math.sign(goX || 1) * 0.36, this.z, this.wagonOn);
       if (edge === null && goX !== 0) goX *= 0.3;
     }
-    if (!this.sheltered) goX += this.gust * this.gustSide * (this.ducked ? 0.25 : 2.9) * this.weather.push;
+    // Hanging on after a catch or a blow, the wind has less of the player to take: nobody is blown off while they cannot answer.
+    const hold = this.ducked ? 0.25 : this.stun > 0 ? 0.3 : 2.9;
+    if (!this.sheltered) goX += this.gust * this.gustSide * hold * this.weather.push;
     const ease = 1 - Math.exp(-dt * (this.grounded ? 13 : 5));
     this.vx += (goX - this.vx) * ease;
     this.vz += (goZ - this.vz) * ease;

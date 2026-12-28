@@ -1,7 +1,7 @@
 // The surfaces the whole scene is made of, and the night sky they all reflect.
 import * as THREE from 'three';
 import type { Kit } from '../platform/kit/types';
-import { clothSkin, plankSkin, plateSkin, rockSkin, roofSkin, snowSkin, type Skin } from './textures';
+import { clothSkin, glowTexture, plankSkin, plateSkin, rockSkin, roofSkin, snowSkin, type Skin } from './textures';
 
 export interface Materials {
   iron: THREE.MeshStandardMaterial;
@@ -17,6 +17,8 @@ export interface Materials {
   snow: THREE.MeshStandardMaterial;
   rock: THREE.MeshStandardMaterial;
   cloth: Skin;
+  /** The soft dark patch under whatever stands on something. */
+  shade: THREE.MeshBasicMaterial;
 }
 
 /** A small night to reflect: dark below, blue above, a cold moon and one warm fire. */
@@ -70,5 +72,6 @@ export function makeMaterials(kit: Kit): Materials {
     snow: made(snow, 0xffffff, 0.88, 0, 2.2),
     rock: made(rock, 0xffffff, 0.9, 0, 5),
     cloth: clothSkin(kit),
+    shade: new THREE.MeshBasicMaterial({ map: glowTexture(kit), color: 0x040912, transparent: true, opacity: 0.72, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -8, polygonOffsetUnits: -40 }),
   };
 }

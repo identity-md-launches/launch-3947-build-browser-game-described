@@ -67,6 +67,16 @@ export class Effects {
 
   landing(x: number, y: number, z: number): void { this.smoke.burst(x, y + 0.05, z, 9, 1.8, 0.5, 0.28, 0.75, 0.82, 0.95, 0, 0.45); }
 
+  /** A footfall in the snow on a roof. */
+  footfall(x: number, y: number, z: number): void {
+    for (let i = 0; i < 3; i += 1) this.smoke.emit({ x: x + spread(0.25), y: y + 0.06, z: z + spread(0.25), vx: spread(1), vy: 0.5 + Math.random() * 0.5, vz: 1.8 + Math.random(), life: 0.4, size: 0.16, grow: 0.5, r: 0.7, g: 0.78, b: 0.92, alpha: 0.4 });
+  }
+
+  /** Breath in the cold. */
+  breath(x: number, y: number, z: number, toX: number, toZ: number): void {
+    for (let i = 0; i < 4; i += 1) this.smoke.emit({ x: x + toX * 0.22, y: y + spread(0.05), z: z + toZ * 0.22, vx: toX * 0.6 + spread(0.2), vy: 0.15 + Math.random() * 0.2, vz: toZ * 0.6 + 1.1 + Math.random() * 0.4, life: 0.7 + Math.random() * 0.4, size: 0.09, grow: 0.42, r: 0.66, g: 0.74, b: 0.88, alpha: 0.28 });
+  }
+
   struck(x: number, y: number, z: number): void { this.glow.burst(x, y + 1.6, z, 12, 4, 0.4, 0.1, 1.6, 1.2, 0.8); }
 
   /** A thing of frost broken: splinters of ice, and the snow it was made of. */

@@ -243,3 +243,44 @@ export function boardTexture(kit: Kit, words: string): THREE.CanvasTexture {
   ctx.fillText(words, 256, 50);
   return finish(canvas, false, true);
 }
+
+/** A lit window with glazing bars and the room behind it: brighter low down, where the lamp stands. */
+export function paneTexture(kit: Kit): THREE.CanvasTexture {
+  const canvas = kit.canvas2d(96, 128);
+  const ctx = context(canvas);
+  const room = ctx.createRadialGradient(48, 84, 6, 48, 74, 84);
+  room.addColorStop(0, '#fff0c4');
+  room.addColorStop(0.4, '#ffbe62');
+  room.addColorStop(1, '#a8521a');
+  ctx.fillStyle = room;
+  ctx.fillRect(0, 0, 96, 128);
+  // Frost in the corners, then the bars.
+  for (const [x, y] of [[0, 0], [96, 0], [0, 128], [96, 128]]) {
+    const rime = ctx.createRadialGradient(x, y, 0, x, y, 34);
+    rime.addColorStop(0, 'rgba(120, 150, 190, 0.8)');
+    rime.addColorStop(1, 'rgba(120, 150, 190, 0)');
+    ctx.fillStyle = rime;
+    ctx.fillRect(0, 0, 96, 128);
+  }
+  ctx.fillStyle = '#1d120a';
+  for (const x of [0, 45, 90]) ctx.fillRect(x, 0, 6, 128);
+  for (const y of [0, 40, 82, 122]) ctx.fillRect(0, y, 96, 6);
+  return finish(canvas, true, true);
+}
+
+/** The face of the station clock. */
+export function clockTexture(kit: Kit): THREE.CanvasTexture {
+  const canvas = kit.canvas2d(256, 256);
+  const ctx = context(canvas);
+  ctx.fillStyle = '#f4e6c2';
+  ctx.fillRect(0, 0, 256, 256);
+  ctx.translate(128, 128);
+  ctx.fillStyle = '#1a1510';
+  for (let i = 0; i < 60; i += 1) {
+    ctx.save();
+    ctx.rotate((i / 60) * Math.PI * 2);
+    if (i % 5 === 0) ctx.fillRect(-4, -118, 8, 26); else ctx.fillRect(-1.5, -118, 3, 10);
+    ctx.restore();
+  }
+  return finish(canvas, false, true);
+}
