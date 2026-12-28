@@ -7,6 +7,9 @@ import type { Particles } from './particles';
 import { COAL, RULES, type Sim } from './sim';
 import { glowTexture } from './textures';
 
+/** The most light one event may throw with Reduce motion on: about what a full lantern gives. */
+const CALM_LIGHT = 10;
+
 export interface Strokes {
   group: THREE.Group;
   /** A light that leaps up at a place and dies away. */
@@ -31,6 +34,13 @@ export function buildStrokes(kit: Kit, m: Materials, glowing: Particles, smoke: 
   const lamp = new THREE.PointLight(0xffc070, 0, 24, 1.5);
   group.add(sweep, wave, burst, lamp);
   let power = 0;
+  // For a player who asked for less motion the flash is a still ring of amber round the engineer, and no
+  // light leaps higher than the lantern itself burns.
+  const halo = new THREE.Mesh(new THREE.RingGeometry(1.12, 1.3, 48).rotateX(-Math.PI / 2), light(0xffa040, 0.5));
+  halo.renderOrder = 8;
+  halo.visible = false;
+  group.add(halo);
+  const softly = (strength: number): number => (kit.reducedMotion ? Math.min(CALM_LIGHT, strength * 0.35) : strength);
 
   const lumps = [0, 1, 2, 3, 4, 5].map((i) => {
     const holder = new THREE.Group();
@@ -53,10 +63,11 @@ export function buildStrokes(kit: Kit, m: Materials, glowing: Particles, smoke: 
   return {
     group,
     pulse(x, y, z, color, strength) {
-      if (strength * (kit.reducedMotion ? 0.35 : 1) < power) return;
+      const reach = softly(strength);
+      if (reach < power) return;
       lamp.position.set(x, y, z);
       lamp.color.setHex(color);
-      power = strength * (kit.reducedMotion ? 0.35 : 1);
+      power = reach;
     },
     update(dt, time, sim) {
       power = Math.max(0, power - power * dt * 6 - dt * 4);
@@ -69,17 +80,19 @@ export function buildStrokes(kit: Kit, m: Materials, glowing: Particles, smoke: 
         sweep.rotation.set(0.1, sim.facing + 1.1 - q * 2.3, 0.12);
         sweepMaterial.opacity = Math.sin(Math.min(1, q * 1.15) * Math.PI) * 0.42;
       }
-      wave.visible = sim.flash > 0;
-      burst.visible = sim.flash > 0;
-      if (sim.flash > 0) {
+      const calm = kit.reducedMotion;
+      halo.visible = calm && sim.flash > 0;
+      if (halo.visible) halo.position.set(sim.x, sim.y + 0.12, sim.z);
+      wave.visible = burst.visible = !calm && sim.flash > 0;
+      if (wave.visible) {
         const t = 1 - sim.flash;
         const wide = 0.6 + (1 - (1 - t) * (1 - t)) * RULES.flashReach;
         wave.position.set(sim.x, sim.y + 0.5, sim.z);
         wave.scale.set(wide, 1, wide);
         waveMaterial.opacity = sim.flash * 0.75;
         burst.position.set(sim.x, sim.y + 1.8, sim.z);
-        burst.scale.setScalar(kit.reducedMotion ? 2.5 : 3 + t * 5);
-        burst.material.opacity = sim.flash * sim.flash * (kit.reducedMotion ? 0.3 : 0.85);
+        burst.scale.setScalar(3 + t * 5);
+        burst.material.opacity = sim.flash * sim.flash * 0.85;
       }
       lumps.forEach((view, i) => {
         const coal = sim.coals[i];

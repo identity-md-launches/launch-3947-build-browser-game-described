@@ -133,7 +133,7 @@ export function buildBeasts(kit: Kit, m: Materials, smoke: Particles, glowing: P
     return { root, wings, coat, ember, shine, spin: 0 };
   };
 
-  const wolves = [0, 1, 2, 3].map(() => makeWolf(false));
+  const wolves = Array.from({ length: PACK.most }, () => makeWolf(false));
   const oldOne = makeWolf(true);
   const owls = [0, 1, 2, 3].map(() => makeOwl());
   const puff = (x: number, y: number, z: number, vx: number, vy: number, vz: number, size: number, alpha: number) =>

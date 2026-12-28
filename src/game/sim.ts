@@ -130,6 +130,8 @@ export class Sim implements Quarry {
   private gustLeft = 0;
   private nextBeam = 0;
   private warnedBeam = -1;
+  /** The last beam to have gone over the player: each one is met once. */
+  private metBeam = -1;
   private flareIn = 4;
   private fallFor = 0;
   private valve = 0;
@@ -166,6 +168,11 @@ export class Sim implements Quarry {
   /** By the burning wagon, where the lantern fills by itself. */
   get byWagon(): boolean { return this.wagonOn && this.z > GUARD.z1 - 3.6 && !this.falling; }
   get height(): number { return this.ducked ? RULES.ducking : RULES.standing; }
+  /** On something so high that a low beam meets even a ducked head: the only answer is to get down from it. */
+  get tooHigh(): boolean {
+    const under = this.grounded ? this.y : footing(this.x, this.z, this.wagonOn);
+    return under !== null && under + RULES.ducking > BEAM;
+  }
 
   private say(event: SimEvent): void { this.events.push(event); }
 
@@ -184,6 +191,8 @@ export class Sim implements Quarry {
     this.time += dt;
     this.safe = Math.max(0, this.safe - dt);
     this.runEngine(dt);
+    // A cold boiler or a burning bridge is lost at once: nothing done in the same moment takes it back.
+    if (!this.falling && this.outOfTime()) return;
     this.unfold(dt);
     this.gusts(dt);
     const zBefore = this.z;
@@ -295,8 +304,8 @@ export class Sim implements Quarry {
       this.say({ type: 'jump' });
     }
 
-    this.moveAxis(this.vx * dt, 0);
-    this.moveAxis(0, this.vz * dt);
+    this.moveAxis(this.vx * dt, 0, want.x * this.vx > 0);
+    this.moveAxis(0, this.vz * dt, want.z * this.vz > 0);
     if (this.z < CAB_FRONT) { this.z = CAB_FRONT; this.vz = Math.max(0, this.vz); }
     if (this.sheltered) {
       const wall = this.z < CAB_BACK ? 1.05 : 1.15;
@@ -305,8 +314,9 @@ export class Sim implements Quarry {
 
     const floor = footing(this.x, this.z, this.wagonOn);
     if (this.grounded) {
-      if (floor === null || floor < this.y - STEP) { this.grounded = false; this.coyote = 0.13; this.vy = 0; }
-      else this.y += (floor - this.y) * Math.min(1, dt * 22);
+      // Ducked, a step down from something on a roof is climbed, not dropped: moveAxis lets no other through.
+      if (floor === null || (floor < this.y - STEP && !this.ducked)) { this.grounded = false; this.coyote = 0.13; this.vy = 0; }
+      else this.y += (floor - this.y) * Math.min(1, dt * (floor < this.y - STEP ? 13 : 22));
     } else {
       this.coyote = Math.max(0, this.coyote - dt);
       this.vy -= RULES.gravity * dt;
@@ -332,14 +342,15 @@ export class Sim implements Quarry {
     if (this.y < 2.0 && !this.sheltered && (floor === null || floor > this.y + REACH)) this.letGo();
   }
 
-  /** One axis of a step. A wall stops it; a ledge within reach of someone in the air is climbed. */
-  private moveAxis(dx: number, dz: number): void {
+  /** One axis of a step, `meant` when the player is pushing that way. A wall stops it; a ledge within reach of someone in the air is climbed. */
+  private moveAxis(dx: number, dz: number, meant: boolean): void {
     if (dx === 0 && dz === 0) return;
     const nx = this.x + dx;
     const nz = this.z + dz;
     const next = footing(nx, nz, this.wagonOn);
-    // Lying low is holding on: nobody crawls or is blown off an edge while ducked.
-    if (this.ducked && this.grounded && (next === null || next < this.y - STEP)) { if (dx !== 0) this.vx = 0; else this.vz = 0; return; }
+    // Lying low is holding on: nobody crawls or is blown off an edge while ducked. They can climb down from what
+    // stands on a roof, if they mean to: between carriages there is always a gap, so any footing is the same roof.
+    if (this.ducked && this.grounded && (next === null || (next < this.y - STEP && !meant))) { if (dx !== 0) this.vx = 0; else this.vz = 0; return; }
     if (next !== null && next > this.y + (this.grounded ? STEP : 0.05)) {
       const here = footing(this.x, this.z, this.wagonOn);
       const inside = here !== null && here > this.y + STEP;
@@ -410,9 +421,10 @@ export class Sim implements Quarry {
     while (this.nextBeam < this.beams.length && this.s - this.beams[this.nextBeam].at > WAGON.z1 + 20) this.nextBeam += 1;
     for (let i = this.nextBeam; i < this.beams.length; i += 1) {
       const now = this.s - this.beams[i].at;
-      const before = now - run;
-      if (before > this.z) continue;
-      if (before <= zBefore && now > this.z && !this.falling) {
+      if (i <= this.metBeam) continue;
+      if (now > this.z) this.metBeam = i;
+      // Beam and player both move: they meet when the one passes the other, whichever way the player runs.
+      if (now - run <= zBefore && now > this.z && !this.falling) {
         const head = this.y + this.height;
         if (head > BEAM && !this.sheltered) {
           this.hurt(0.34);
@@ -512,7 +524,7 @@ export class Sim implements Quarry {
       this.working = true;
       this.facing = Math.PI;
       this.lantern = Math.min(1, this.lantern + dt * 0.62);
-      this.pressure = Math.max(0.02, this.pressure - dt * 0.045);
+      this.pressure = Math.max(0, this.pressure - dt * 0.045);
       this.effort = this.lantern;
       if (this.lantern >= 1) { this.everFilled = true; this.effort = 0; this.say({ type: 'filled' }); }
     } else if (spot.kind === 'coal') this.effort = 0;
@@ -535,7 +547,8 @@ export class Sim implements Quarry {
       }
     }
     this.usedLast = want.use;
-    if (!this.falling) this.grip = Math.min(1, this.grip + dt * (this.inCab ? 0.07 : 0.006));
+    // Grip that is gone stays gone: judge() ends the run on it.
+    if (!this.falling && this.grip > 0) this.grip = Math.min(1, this.grip + dt * (this.inCab ? 0.07 : 0.006));
   }
 
   /** Lantern fire that lighting or trimming this lamp takes. */
@@ -685,14 +698,20 @@ export class Sim implements Quarry {
   }
 
   // ---- how it ends ---------------------------------------------------------
+  /** The two losses that belong to the train: no pressure, or the fire still coupled at the bridge. */
+  private outOfTime(): boolean {
+    if (this.pressure <= 0) this.ending = 'pressure';
+    else if (this.wagonOn && this.s >= BRIDGE) this.ending = 'bridge';
+    return this.ending !== null;
+  }
+
   private judge(): void {
     if (this.grip <= 0 && !this.falling) { this.vx = this.x >= 0 ? 4 : -4; this.vy = 3; this.letGo(); }
     if (this.falling) {
       if (this.fallFor > 1.05) this.ending = this.grip <= 0 ? 'grip' : 'fell';
       return;
     }
-    if (this.pressure <= 0) { this.ending = 'pressure'; return; }
-    if (this.wagonOn && this.s >= BRIDGE) { this.ending = 'bridge'; return; }
+    if (this.outOfTime()) return;
     if (this.toStation <= 0.6 || (this.toStation < 6 && this.speed < 0.7)) {
       if (this.lit === LAMPS.length) {
         this.score += Math.round((1000 + this.grip * 300 + this.lamps.reduce((sum, flame) => sum + flame, 0) * 100) * this.weather.bonus);

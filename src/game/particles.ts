@@ -60,6 +60,7 @@ const STRIDE = 17;
 export class Particles {
   readonly points: THREE.Points;
   private readonly capacity: number;
+  private limit: number;
   private count = 0;
   private readonly data: Float32Array;
   private readonly positions: Float32Array;
@@ -73,6 +74,7 @@ export class Particles {
 
   constructor(capacity: number, kind: 'glow' | 'smoke') {
     this.capacity = capacity;
+    this.limit = capacity;
     this.data = new Float32Array(capacity * STRIDE);
     this.positions = new Float32Array(capacity * 3);
     this.colors = new Float32Array(capacity * 4);
@@ -98,7 +100,7 @@ export class Particles {
   }
 
   emit(s: Spark): void {
-    if (this.count >= this.capacity) return;
+    if (this.count >= this.limit) return;
     const o = this.count * STRIDE;
     const d = this.data;
     d[o] = s.x; d[o + 1] = s.y; d[o + 2] = s.z;
@@ -111,6 +113,13 @@ export class Particles {
     d[o + 14] = s.alpha ?? 1;
     d[o + 15] = s.grow ?? 0;
     this.count += 1;
+  }
+
+  /** How many of the pool may be alight at once. Any over it go out. */
+  setLimit(most: number): void {
+    this.limit = Math.min(this.capacity, most);
+    this.count = Math.min(this.count, this.limit);
+    this.geometry.setDrawRange(0, this.count);
   }
 
   /** A round burst. */

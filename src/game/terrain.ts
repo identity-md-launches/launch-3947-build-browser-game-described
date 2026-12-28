@@ -15,12 +15,18 @@ export interface Terrain {
   /** How far down the gorge falls beside the train right now, 0 to 1. */
   gorge: number;
   update(s: number, time: number): void;
+  /** Draws the shorter, thinner country of Low quality, or all of it. */
+  detail(low: boolean): void;
   setBeams(beams: Beam[]): void;
 }
 
 const STRIP = 90;
 const ALONG = 18;
 const BEHIND = 230;
+/** How far ahead the country is drawn, the pines tried for in each strip of it, and the sleepers. */
+const AHEAD = { low: 330, full: 510 };
+const PINES = { low: 34, full: 72 };
+const SLEEPERS = { low: 130, full: 230 };
 const XS = [-190, -150, -118, -92, -72, -57, -45, -36, -29, -23, -18, -14, -11, -8.5, -6.8, -5.4, -4.2, -3.2, -2.2, 0, 2.2, 3.2, 4.2, 5.4, 6.8, 8.5, 11, 14, 18, 23, 29, 36, 45, 57, 72, 92, 118, 150, 190];
 
 /** 1 in the middle of the gorge, 0 on the plateau. */
@@ -46,7 +52,19 @@ export function ground(x: number, d: number): number {
   return h - g * (58 + noise2(x * 0.04, d * 0.05) * 14);
 }
 
-interface Strip { index: number; mesh: THREE.Mesh; place: THREE.BufferAttribute; tint: THREE.BufferAttribute; face: THREE.BufferAttribute; uv: THREE.BufferAttribute; pines: THREE.InstancedMesh; rocks: THREE.InstancedMesh; poles: THREE.InstancedMesh; shades: THREE.InstancedMesh; cabin: THREE.Group; holder: THREE.Group }
+/** How much of a strip's greenery is drawn: its pines, and the shadows on its snow. */
+interface Stand { pines: number; shades: number }
+interface Strip {
+  index: number;
+  mesh: THREE.Mesh;
+  place: THREE.BufferAttribute; tint: THREE.BufferAttribute; face: THREE.BufferAttribute; uv: THREE.BufferAttribute;
+  pines: THREE.InstancedMesh; rocks: THREE.InstancedMesh; poles: THREE.InstancedMesh; shades: THREE.InstancedMesh;
+  cabin: THREE.Group;
+  holder: THREE.Group;
+  /** At Low quality, and in full. */
+  some: Stand;
+  whole: Stand;
+}
 
 /** A pine heavy with snow: tiers of drooping boughs, snow along the tops of them and dark green between. */
 function pineShape(): THREE.BufferGeometry {
@@ -151,9 +169,11 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
   const shadeShape = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2).translate(0, 0, 0.34);
   const shadeTurn = Math.atan2(-MOON.x, -MOON.z);
   const shadeRun = Math.hypot(MOON.x, MOON.z) / MOON.y;
-  const ahead = kit.quality === 'low' ? 330 : 510;
-  const count = Math.ceil((ahead + BEHIND) / STRIP) + 1;
-  const pinesEach = kit.quality === 'low' ? 34 : 72;
+  // Built at its fullest, and drawn in part at Low quality, so the setting works at once whenever it changes.
+  let few = kit.quality === 'low';
+  let ahead = few ? AHEAD.low : AHEAD.full;
+  const stripsIn = (reach: number): number => Math.ceil((reach + BEHIND) / STRIP) + 1;
+  const count = stripsIn(AHEAD.full);
   const strips: Strip[] = [];
   const cols = XS.length;
   const index: number[] = [];
@@ -177,12 +197,12 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
     const mesh = new THREE.Mesh(geometry, land);
     mesh.receiveShadow = true;
     mesh.frustumCulled = false;
-    const pines = new THREE.InstancedMesh(pine, pineMaterial, pinesEach);
+    const pines = new THREE.InstancedMesh(pine, pineMaterial, PINES.full);
     const rocks = new THREE.InstancedMesh(rockShape, m.rock, 12);
     const poles = new THREE.InstancedMesh(pole, m.darkWood, 2);
     for (const set of [pines, rocks, poles]) { set.frustumCulled = false; holder.add(set); }
     poles.castShadow = true;
-    const shades = new THREE.InstancedMesh(shadeShape, m.shade, pinesEach + 14);
+    const shades = new THREE.InstancedMesh(shadeShape, m.shade, PINES.full + 14);
     shades.frustumCulled = false;
     shades.renderOrder = 1;
     const cabin = cabinModel.clone();
@@ -191,13 +211,18 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
     wire.frustumCulled = false;
     holder.add(mesh, wire);
     group.add(holder);
-    strips.push({ index: -9999, mesh, place, tint, face, uv, pines, rocks, poles, shades, cabin, holder });
+    strips.push({ index: -9999, some: { pines: 0, shades: 0 }, whole: { pines: 0, shades: 0 }, mesh, place, tint, face, uv, pines, rocks, poles, shades, cabin, holder });
   }
 
   const dummy = new THREE.Object3D();
   const flat = new THREE.Object3D();
   flat.rotation.order = 'YXZ';
   const normal = new THREE.Vector3();
+  const thin = (strip: Strip) => {
+    const drawn = few ? strip.some : strip.whole;
+    strip.pines.count = drawn.pines;
+    strip.shades.count = drawn.shades;
+  };
   const fill = (strip: Strip, n: number) => {
     strip.index = n;
     const d0 = n * STRIP;
@@ -256,7 +281,10 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
       shadow(cabinX, at, 4.4, 9);
     }
     let standing = 0;
-    for (let i = 0; i < pinesEach; i += 1) {
+    // Shadows of the pines are laid last, in the order the pines stand: the first of both are the ones Low quality draws.
+    const boughs: Array<[number, number, number, number]> = [];
+    for (let i = 0; i < PINES.full; i += 1) {
+      if (i === PINES.low) strip.some.pines = standing;
       const side = rand() < 0.5 ? -1 : 1;
       const far = 14.5 + Math.pow(rand(), 1.4) * 104;
       const d = d0 + rand() * STRIP;
@@ -272,9 +300,9 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
       dummy.updateMatrix();
       strip.pines.setMatrixAt(standing, dummy.matrix);
       standing += 1;
-      shadow(x, d, size * tall * 5.6, size * 4.4);
+      boughs.push([x, d, size * tall * 5.6, size * 4.4]);
     }
-    strip.pines.count = standing;
+    strip.whole.pines = standing;
     for (let i = 0; i < 12; i += 1) {
       const x = (rand() < 0.5 ? -1 : 1) * (10 + rand() * 40);
       const d = d0 + rand() * STRIP;
@@ -286,6 +314,10 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
       strip.rocks.setMatrixAt(i, dummy.matrix);
       if (size > 0) shadow(x, d, size * 1.3, size * 3.2);
     }
+    strip.some.shades = shaded + strip.some.pines;
+    for (const [x, d, tall, wide] of boughs) shadow(x, d, tall, wide);
+    strip.whole.shades = shaded;
+    thin(strip);
     for (let i = 0; i < 2; i += 1) {
       dummy.position.set(-9.2, -0.95, -i * 45);
       dummy.rotation.set(0, 0, 0);
@@ -293,7 +325,6 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
       dummy.updateMatrix();
       strip.poles.setMatrixAt(i, dummy.matrix);
     }
-    strip.shades.count = shaded;
     strip.shades.instanceMatrix.needsUpdate = true;
     strip.pines.instanceMatrix.needsUpdate = true;
     strip.rocks.instanceMatrix.needsUpdate = true;
@@ -302,15 +333,19 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
 
   // ---- the track: rails that never move, sleepers that do --------------------
   const track = new Welder();
-  for (const x of [-0.75, 0.75]) track.box(m.steel, 0.07, 0.13, ahead + BEHIND, x, 0.08, (BEHIND - ahead) / 2, 4);
+  // Worn smooth: relief on something this thin and this long only shows as glitter through the train.
+  const railSteel = m.steel.clone();
+  railSteel.bumpMap = null;
+  for (const x of [-0.75, 0.75]) track.beam(railSteel, 0.07, 0.13, x, 0.08, -AHEAD.full, BEHIND, 4);
   for (const rail of track.weld(group)) rail.castShadow = false;
   const gap = 0.9;
-  const sleeperCount = kit.quality === 'low' ? 130 : 230;
-  const sleepers = new THREE.InstancedMesh(new Welder().box(m.darkWood, 2.6, 0.12, 0.26, 0, 0, 0).one(), m.darkWood, sleeperCount);
+  const sleepers = new THREE.InstancedMesh(new Welder().box(m.darkWood, 2.6, 0.12, 0.26, 0, 0, 0).one(), m.darkWood, SLEEPERS.full);
   sleepers.receiveShadow = true;
   sleepers.frustumCulled = false;
-  for (let i = 0; i < sleeperCount; i += 1) {
-    dummy.position.set(0, -0.02, (i - sleeperCount * 0.72) * gap);
+  // The nearest come first, so the first so many are the ones to keep at Low quality.
+  const nearest = Array.from({ length: SLEEPERS.full }, (_, i) => i - SLEEPERS.full * 0.72).sort((a, b) => Math.abs(a + 29) - Math.abs(b + 29));
+  for (let i = 0; i < SLEEPERS.full; i += 1) {
+    dummy.position.set(0, -0.02, nearest[i] * gap);
     dummy.rotation.set(0, 0, 0);
     dummy.scale.setScalar(1);
     dummy.updateMatrix();
@@ -323,9 +358,9 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
   const b = new Welder();
   const L = BRIDGE_LENGTH + 10;
   for (const side of [-1, 1]) {
-    b.box(m.red, 0.35, 0.5, L, side * 2.5, -0.35, -L / 2, 3);
-    b.box(m.red, 0.18, 0.18, L, side * 2.75, 1.15, -L / 2, 3);
-    b.box(m.red, 0.3, 0.4, L, side * 2.2, -5.2, -L / 2, 3);
+    b.beam(m.red, 0.35, 0.5, side * 2.5, -0.35, -L, 0, 3);
+    b.beam(m.red, 0.18, 0.18, side * 2.75, 1.15, -L, 0, 3);
+    b.beam(m.red, 0.3, 0.4, side * 2.2, -5.2, -L, 0, 3);
     for (let i = 0; i <= 40; i += 1) {
       const z = -(i / 40) * L;
       b.box(m.red, 0.14, 1.5, 0.14, side * 2.75, 0.45, z);
@@ -432,18 +467,35 @@ export function buildTerrain(kit: Kit, m: Materials): Terrain {
   station.visible = false;
   group.add(station);
 
+  let shownAt = 0;
+  const lay = (s: number) => {
+    const first = Math.floor((s - BEHIND) / STRIP);
+    const drawn = stripsIn(ahead);
+    for (let k = 0; k < count; k += 1) {
+      const n = first + k;
+      const strip = strips[((n % count) + count) % count];
+      strip.holder.visible = k < drawn;
+      if (k >= drawn) continue;
+      if (strip.index !== n) fill(strip, n);
+      strip.holder.position.z = s - n * STRIP;
+    }
+  };
+  sleepers.count = few ? SLEEPERS.low : SLEEPERS.full;
+
   const terrain: Terrain = {
     group,
     gorge: 0,
+    detail(low) {
+      few = low;
+      ahead = low ? AHEAD.low : AHEAD.full;
+      sleepers.count = low ? SLEEPERS.low : SLEEPERS.full;
+      for (const strip of strips) thin(strip);
+      lay(shownAt);
+    },
     setBeams(list) { beams = list; },
     update(s, time) {
-      const first = Math.floor((s - BEHIND) / STRIP);
-      for (let k = 0; k < count; k += 1) {
-        const n = first + k;
-        const strip = strips[((n % count) + count) % count];
-        if (strip.index !== n) fill(strip, n);
-        strip.holder.position.z = s - n * STRIP;
-      }
+      shownAt = s;
+      lay(s);
       sleepers.position.z = s % gap;
       terrain.gorge = chasm(s - 40, 12);
       bridge.position.z = s - (BRIDGE - 2);

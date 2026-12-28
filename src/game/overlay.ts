@@ -211,17 +211,11 @@ export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, state:
   /** How much of the time to act is left, 0 to 1, or -1 for a call without a clock. */
   let left = -1;
   let color = INK;
-  if (beam) { words = 'Duck: low beam'; color = '#ff9d8c'; left = sim.beamIn / 1.9; }
+  if (beam) { words = sim.tooHigh ? 'Step down, then duck' : 'Duck: low beam'; color = '#ff9d8c'; left = sim.beamIn / 1.9; }
   else if (owl) { words = 'Duck or strike: owl'; color = FROST; left = 1 - owl.t / PACK.dive; }
   else if (flare) { words = 'Duck: fire'; color = '#ffb27a'; if (sim.flareWarn > 0) left = sim.flareWarn / 1.1; }
   else if (wolf) { words = 'Strike or jump: wolf'; color = FROST; left = wolf.state === 'crouch' ? 1 - wolf.t / sim.weather.crouch : 0; }
-  else if (gust) {
-    // Which way to push depends on which way the player looks along the train.
-    camera.getWorldDirection(view);
-    const right = sim.gustSide * (view.z < 0 ? 1 : -1) > 0;
-    words = right ? 'Gust: hold left' : 'Gust: hold right';
-    color = '#cfe0ff';
-  }
+  else if (gust) { words = 'Duck: gust'; color = '#cfe0ff'; }
   if (words) {
     ctx.font = CALL;
     const wide = ctx.measureText(words).width + 28;

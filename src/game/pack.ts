@@ -70,6 +70,8 @@ export interface Quarry {
 export interface Blow { kind: 'wolf' | 'old' | 'oldgone' | 'owl'; x: number; y: number; z: number; carried: boolean }
 
 export const PACK = {
+  /** Most wolves about at once, not counting Old Rime. */
+  most: 4,
   chase: 4.6,
   leap: 0.75,
   spring: 0.44,
@@ -119,7 +121,8 @@ export class Pack {
 
   // ---- wolves ----------------------------------------------------------------
   private addWolf(q: Quarry, old: boolean): void {
-    if (this.wolves.length >= 5) return;
+    // Never more than four and their leader, whose place is always kept for him.
+    if (this.wolves.filter((wolf) => wolf.old === old).length >= (old ? 1 : PACK.most)) return;
     // They board where the train is lowest, and never on top of the player.
     const places = [CARS[2], CARS[4], CARS[0]].map((car) => (car.z0 + car.z1) / 2 + (this.rand() - 0.5) * 5);
     const open = places.filter((z) => Math.abs(z - q.z) > 10);

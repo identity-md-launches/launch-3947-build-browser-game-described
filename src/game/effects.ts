@@ -6,7 +6,7 @@ import type { Sim } from './sim';
 const spread = (amount: number): number => (Math.random() - 0.5) * amount;
 
 export class Effects {
-  constructor(private readonly glow: Particles, private readonly smoke: Particles, private readonly plenty: number) {}
+  constructor(private readonly glow: Particles, private readonly smoke: Particles, /** Share of the smoke and flame to make, 0 to 1. */ public plenty: number) {}
 
   /** The steady output of the train for one frame. `adrift` is how far the cut wagon has fallen behind. */
   run(dt: number, sim: Sim, adrift: number, braking: boolean): void {

@@ -9,13 +9,13 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import type { Game, GameDefinition, InputState, Kit, RunOptions } from '../platform/kit/types';
+import type { Game, GameDefinition, HudLayout, InputState, Kit, RunOptions } from '../platform/kit/types';
 import { createSound } from './audio';
 import { Effects } from './effects';
 import { buildBeasts } from './beasts';
 import { buildEngineer } from './engineer';
 import { guardPass } from './guard';
-import { footing, GUARD, LAMPS, STATION, WAGON } from './layout';
+import { FIRST_CAR, footing, GUARD, LAMPS, STATION, WAGON } from './layout';
 import { makeMaterials, nightEnvironment } from './materials';
 import { levelOf, type Part } from './night';
 import { clamp, turnTo } from './noise';
@@ -31,6 +31,11 @@ const FOG = 0.0052;
 const CAMERA_DISTANCE = 6.4;
 /** Height of the view inside a snow shed: over the roofs of the train, under the beams. */
 const SHED_VIEW = 5;
+const SHADOWS: Record<Kit['quality'], number> = { low: 1024, medium: 1024, high: 2048 };
+/** Edge smoothing of the scene before the glow. */
+const SAMPLES: Record<Kit['quality'], number> = { low: 0, medium: 0, high: 4 };
+/** Where a run is on the line when Old Rime comes. */
+const OLD_AT = 4650;
 
 const ENDINGS: Record<Ending, { title: string; reason: string }> = {
   arrived: { title: 'The line is lit', reason: 'Three lamps burning, the fire left behind, and everyone aboard is safe at Far Harrow.' },
@@ -56,9 +61,9 @@ function setup(kit: Kit): Game {
   const train = buildTrain(kit, materials);
   const sky = buildSky(kit, materials);
   const engineer = buildEngineer(materials);
-  const glow = new Particles(kit.quality === 'low' ? 700 : 2200, 'glow');
-  const smoke = new Particles(kit.quality === 'low' ? 260 : 800, 'smoke');
-  const effects = new Effects(glow, smoke, kit.quality === 'low' ? 0.45 : 1);
+  const glow = new Particles(2200, 'glow');
+  const smoke = new Particles(800, 'smoke');
+  const effects = new Effects(glow, smoke, 1);
   const beasts = buildBeasts(kit, materials, smoke, glow);
   const strokes = buildStrokes(kit, materials, glow, smoke);
   // The patch of dark under the engineer's feet: in a jump it shows where they will come down.
@@ -69,8 +74,6 @@ function setup(kit: Kit): Game {
   scene.add(new THREE.HemisphereLight(0x6f8fc4, 0x2a3448, 0.6));
   const moon = new THREE.DirectionalLight(0xa9c4ff, 1.65);
   moon.castShadow = true;
-  const shadowSize = kit.quality === 'high' ? 2048 : 1024;
-  moon.shadow.mapSize.set(shadowSize, shadowSize);
   moon.shadow.camera.left = -26;
   moon.shadow.camera.right = 26;
   moon.shadow.camera.top = 26;
@@ -83,6 +86,27 @@ function setup(kit: Kit): Game {
   const lanternLight = new THREE.PointLight(0xffa552, 6, 9, 1.6);
   scene.add(lanternLight);
   const sound = createSound(kit);
+
+  // ---- the player's quality setting, which can change at any moment -------------
+  let drawnAt: Kit['quality'] | null = null;
+  const tune = () => {
+    const { quality } = kit;
+    if (quality === drawnAt) return;
+    drawnAt = quality;
+    const low = quality === 'low';
+    terrain.detail(low);
+    sky.detail(quality);
+    glow.setLimit(low ? 700 : 2200);
+    smoke.setLimit(low ? 260 : 800);
+    effects.plenty = low ? 0.45 : 1;
+    // The kit draws no shadow map at Low: without this the last one drawn would stay on everything.
+    moon.castShadow = !low;
+    if (moon.shadow.mapSize.x !== SHADOWS[quality]) {
+      moon.shadow.mapSize.set(SHADOWS[quality], SHADOWS[quality]);
+      moon.shadow.map?.dispose();
+      moon.shadow.map = null;
+    }
+  };
 
   // ---- the run ---------------------------------------------------------------
   let runs = 0;
@@ -110,6 +134,8 @@ function setup(kit: Kit): Game {
   const told = new Set<string>();
   let started = false;
   let done = false;
+  /** The kit's layout as the end screen left it: a new one of the same size means that screen has gone. */
+  let endLayout: HudLayout | null = null;
   let titleTurn = 0;
   /** How far the view has come down to look along the inside of a snow shed, 0 to 1. */
   let covered = 0;
@@ -168,7 +194,8 @@ function setup(kit: Kit): Game {
   };
   const control = (keyboard: string, touch: string, pad: string): string => (device === 'touch' ? touch : device === 'gamepad' ? pad : keyboard);
   const strikeKey = () => control('F or left mouse', 'Shovel', 'Right trigger');
-  const flashKey = () => control('Shift', 'Flash', 'B');
+  const jumpKey = () => control('Space', 'Tap Jump', 'A');
+  const flashKey = () => control('Shift', 'Tap Flash', 'B');
 
   const kick = (amount: number) => { if (!kit.reducedMotion) shake = Math.max(shake, amount); };
 
@@ -220,7 +247,13 @@ function setup(kit: Kit): Game {
       case 'jump': sound.play('jump'); effects.landing(x, y, z); break;
       case 'land': sound.play('land'); effects.landing(x, y, z); break;
       case 'mantle': sound.play('mantle'); kick(0.05); break;
-      case 'caught': sound.play('mantle'); hurt = 0.6; kick(0.2); weigh(0.05, -2); tell('You caught the edge. Your grip will not take many of those.', 3, 2); break;
+      case 'caught':
+        sound.play('mantle');
+        hurt = 0.6;
+        kick(0.2);
+        weigh(0.05, -2);
+        if (!teach('edge', `You caught the edge, and it cost you grip. ${jumpKey()} to clear the gaps.`, 4.5)) tell('You caught the edge. Your grip will not take many of those.', 3, 2);
+        break;
       case 'gust': sound.play('gust', -sim.gustSide * Math.cos(camYaw) * 0.6); kick(0.08); break;
       case 'dodged': sound.play('dodged'); kick(0.05); break;
       case 'beamhit':
@@ -230,7 +263,7 @@ function setup(kit: Kit): Game {
         effects.struck(x, y, z);
         weigh(0.07, 4);
         strokes.pulse(x, y + 1.7, z, 0xffe0b0, 40);
-        tell('Struck by a beam. Duck when the bell rings.', 3, 2);
+        tell(sim.tooHigh ? 'Struck by a beam. Step down before you duck.' : 'Struck by a beam. Duck when the bell rings.', 3, 2);
         break;
       case 'flarewarn': if (z > GUARD.z0) sound.play('flarewarn'); break;
       case 'flare': if (z > GUARD.z0 - 14) { sound.play('flare'); kick(0.07); } break;
@@ -267,8 +300,7 @@ function setup(kit: Kit): Game {
       case 'filled': sound.play('filled'); strokes.pulse(x, y + 1.2, z, 0xffb050, 26); tell(sim.byWagon ? 'The wagon fire has filled your lantern.' : 'The lantern is full. Carry it to the lamps.', 2.6); break;
       case 'flash':
         sound.play('flash');
-        effects.flashed(x, y, z);
-        strokes.pulse(x, y + 2.2, z, 0xffbc60, 190);
+        if (!kit.reducedMotion) { effects.flashed(x, y, z); strokes.pulse(x, y + 2.2, z, 0xffbc60, 190); }
         weigh(0.05, 6);
         kick(0.12);
         break;
@@ -345,7 +377,7 @@ function setup(kit: Kit): Game {
       working: sim.filling ? 'fire' : sim.working && sim.work.kind === 'lamp' ? 'lamp' : sim.working && sim.work.kind === 'lever' ? 'lever' : 'none',
       swing: sim.swing > 0 ? 1 - sim.swing / RULES.swingTime : 0, inCab: sim.inCab && pace < 0.45,
       gust: sim.sheltered ? 0 : sim.gust * sim.gustSide, facing: sim.facing,
-      blow: sim.blow > 0 ? 1 - sim.blow / RULES.blowTime : 0, flash: sim.flash, fire: sim.lantern,
+      blow: sim.blow > 0 ? 1 - sim.blow / RULES.blowTime : 0, flash: sim.flash, glare: kit.reducedMotion ? 0 : sim.flash, fire: sim.lantern,
     });
     engineer.group.updateMatrixWorld(true);
     engineer.lantern.getWorldPosition(lanternAt);
@@ -400,9 +432,11 @@ function setup(kit: Kit): Game {
 
   const objective = (): string => {
     if (sim.coalFed < 2 && sim.time < 20) return 'Shovel coal into the firebox';
-    if (sim.pressure < 0.24) return 'Pressure is failing: back to the cab';
+    if (sim.pressure < 0.24) return sim.inCab ? 'Pressure is failing: shovel coal' : 'Pressure is failing: back to the cab';
     const dark = LAMPS.length - sim.lit;
     if (sim.lit === 0 && !sim.everFilled && sim.lantern < 0.9 && sim.relit === 0) return 'Fill your lantern at the firebox';
+    // The first way out of the cab: behind the view, and over a gap.
+    if (sim.relit === 0 && sim.z < FIRST_CAR && sim.lantern >= RULES.lampFire) return `Turn to the tail. ${jumpKey()} to clear the gaps`;
     if (sim.pack.old) return dark > 0 ? `Break Old Rime. Lamps lit: ${sim.lit} of 3` : 'Break Old Rime before he smothers the lamps';
     if (sim.wagonOn && (dark === 0 || sim.toBridge < 900)) return 'Uncouple the burning wagon at the tail';
     if (dark > 0 && sim.lantern < RULES.lampFire) return sim.wagonOn ? 'Fetch fire: the firebox or the burning wagon' : 'Fetch fire from the firebox';
@@ -430,7 +464,7 @@ function setup(kit: Kit): Game {
   /** How well the night went, for a run that was won. */
   const rating = (): string => {
     const marks = (sim.oldDown ? 1 : 0) + (sim.grip >= 0.5 ? 1 : 0) + (sim.blown <= 4 ? 1 : 0);
-    return marks === 3 ? 'Master of the line' : marks === 2 ? 'Driver' : marks === 1 ? 'Fireman' : 'Stoker';
+    return marks === 3 ? 'Master' : marks === 2 ? 'Driver' : marks === 1 ? 'Fireman' : 'Stoker';
   };
 
   const finish = (how: Ending) => {
@@ -438,17 +472,20 @@ function setup(kit: Kit): Game {
     const won = how === 'arrived';
     sound.play(won ? 'win' : 'lose');
     sound.work(0);
+    // Four figures to a row on a phone on its side: labels and values are kept short enough for one line each.
+    kit.hud.say('');
+    endLayout = null;
     kit.end({
       won,
       title: ENDINGS[how].title,
       reason: ENDINGS[how].reason,
       results: [
         { label: 'Time', value: `${Math.floor(sim.time / 60)}:${String(Math.floor(sim.time % 60)).padStart(2, '0')}` },
-        won ? { label: 'Rating', value: rating() } : { label: 'Line run', value: `${(sim.s / 1000).toFixed(1)} of ${(STATION / 1000).toFixed(1)} km` },
-        { label: 'Lamps burning', value: `${sim.lit} of 3` },
-        { label: 'Burning wagon', value: sim.wagonOn ? 'Still coupled' : `Cut ${Math.round(sim.cutAt / 10) * 10} m early` },
-        { label: 'Wolves and owls beaten', value: String(sim.wolvesDown + sim.owlsDown) },
-        { label: 'Old Rime', value: sim.oldDown ? 'Broken' : sim.s < 4650 ? 'Not met' : 'Escaped' },
+        won ? { label: 'Rating', value: rating() } : { label: 'Distance', value: `${(sim.s / 1000).toFixed(1)}/${(STATION / 1000).toFixed(1)} km` },
+        { label: 'Lamps', value: `${sim.lit}/3` },
+        { label: 'Wagon', value: sim.wagonOn ? 'Coupled' : `${sim.cutAt >= 995 ? `${(sim.cutAt / 1000).toFixed(1)} km` : `${Math.round(sim.cutAt / 10) * 10} m`} early` },
+        { label: 'Foes beaten', value: String(sim.wolvesDown + sim.owlsDown) },
+        { label: 'Old Rime', value: sim.oldDown ? 'Broken' : sim.s < OLD_AT ? 'Unseen' : 'Escaped' },
       ],
     });
   };
@@ -456,21 +493,58 @@ function setup(kit: Kit): Game {
   // ---- drawing, with a soft glow on everything bright --------------------------
   let composer: EffectComposer | null = null;
   let composedAt = '';
+  /** The composer keeps the pixel ratio it was made at and multiplies by it: sizes are handed over with it taken out. */
+  let composerRatio = 1;
   const sized = new THREE.Vector2();
   const render = (renderer: THREE.WebGLRenderer) => {
+    tune();
     if (kit.quality === 'low') { renderer.render(scene, camera); return; }
     renderer.getDrawingBufferSize(sized);
     if (!composer) {
-      const target = new THREE.WebGLRenderTarget(sized.x, sized.y, { type: THREE.HalfFloatType, samples: kit.quality === 'high' ? 4 : 0 });
+      const target = new THREE.WebGLRenderTarget(sized.x, sized.y, { type: THREE.HalfFloatType, samples: SAMPLES[kit.quality] });
       composer = new EffectComposer(renderer, target);
+      composerRatio = renderer.getPixelRatio();
+      composer.setSize(sized.x / composerRatio, sized.y / composerRatio);
       composer.addPass(new RenderPass(scene, camera));
       composer.addPass(guardPass());
       composer.addPass(new UnrealBloomPass(new THREE.Vector2(sized.x / 2, sized.y / 2), 0.55, 0.65, 1));
       composer.addPass(new OutputPass());
     }
+    const samples = SAMPLES[kit.quality];
+    if (composer.renderTarget1.samples !== samples) {
+      for (const target of [composer.renderTarget1, composer.renderTarget2]) { target.samples = samples; target.dispose(); }
+    }
     const key = `${sized.x}x${sized.y}`;
-    if (key !== composedAt) { composedAt = key; composer.setSize(sized.x, sized.y); }
+    if (key !== composedAt) { composedAt = key; composer.setSize(sized.x / composerRatio, sized.y / composerRatio); }
     composer.render();
+  };
+
+  /** The world as the title shows it: the train running on, two lamps burning and the third dark. */
+  const toTitle = () => {
+    sim = new Sim(1, 'clear');
+    sim.lamps = [0.8, 0, 0.9];
+    sim.lantern = 0.8;
+    started = false;
+    done = false;
+    endLayout = null;
+    terrain.setBeams([]);
+    train.reset();
+    glow.clear();
+    smoke.clear();
+    shake = 0; hurt = 0; stoked = 0; freeze = 0; punch = 0; danger = 0;
+    fog.density = FOG;
+    camera.fov = 58;
+    camera.updateProjectionMatrix();
+  };
+
+  /** Whether the player has left the run for the title. The kit does not say so: it stops a run that has not ended, or its end screen goes. */
+  const left = (): boolean => {
+    if (!started) return false;
+    if (!sim.ending) return true;
+    const now = kit.hud.layout();
+    if (endLayout && now.width === endLayout.width && now.height === endLayout.height) return now !== endLayout;
+    endLayout = now;
+    return false;
   };
 
   const intent: Intent = { x: 0, z: 0, jump: false, duck: false, use: false, shovel: false, flash: false };
@@ -546,6 +620,7 @@ function setup(kit: Kit): Game {
     },
     idle(dt: number) {
       clearOverlay(kit.hud.canvas);
+      if (left()) toTitle();
       if (!started) {
         // The title: the train runs on across the plateau, short of the gorge, seen from beside it.
         titleTurn += dt * (kit.reducedMotion ? 0 : 0.08);
@@ -597,20 +672,19 @@ function setup(kit: Kit): Game {
       };
     },
   };
-  // On the title two lamps still burn and the third is dark.
-  sim.lamps = [0.8, 0, 0.9];
-  sim.lantern = 0.8;
+  tune();
+  toTitle();
   return game;
 }
 
 export const gameDefinition: GameDefinition = {
   title: 'Emberline',
   tagline: 'Keep the fire in. Bring the night train home.',
-  briefing: 'Your night train is crossing a frozen plateau with its signal lamps blown out and its last wagon on fire. Keep coal on the boiler, carry fire along the roofs to all three lamps, and uncouple the wagon before the bridge. Reach Far Harrow with every lamp lit, and watch for the frost that hunts the light.',
+  briefing: 'Your train races across a frozen plateau with three dark lamps and a burning wagon. Shovel coal, refill your lantern at the firebox, and relight the roof lamps. Cut the wagon before the bridge and reach Far Harrow with all three burning as wolves hunt the light.',
   theme: { accent: '#ffb24a', ink: '#f6ecd9', surface: '#0b1220' },
   actions: { primary: 'Shovel', secondary: 'Duck', jump: 'Jump', use: 'Use', dash: 'Flash' },
   options: [
-    { id: 'difficulty', label: 'Difficulty', choices: [{ id: 'clear', label: 'Clear night' }, { id: 'frost', label: 'Hard frost' }, { id: 'blizzard', label: 'Blizzard' }] },
+    { id: 'difficulty', label: 'Level', choices: [{ id: 'clear', label: 'Calm' }, { id: 'frost', label: 'Frost' }, { id: 'blizzard', label: 'Storm' }] },
   ],
   setup,
 };

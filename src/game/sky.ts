@@ -82,8 +82,13 @@ void main() {
   #include <colorspace_fragment>
 }`;
 
+/** Flakes in the air. They lie at random in the buffer, so the first so many are as even as all of them. */
+const FLAKES: Record<Kit['quality'], number> = { low: 1800, medium: 4500, high: 8000 };
+
 export interface Sky {
   group: THREE.Group;
+  /** How much of the snow is drawn, for the player's quality setting. */
+  detail(quality: Kit['quality']): void;
   /** wind is the sideways speed of the air, train the speed the train runs at. */
   update(dt: number, time: number, camera: THREE.PerspectiveCamera, train: number, wind: number, storm: number): void;
 }
@@ -146,7 +151,7 @@ export function buildSky(kit: Kit, m: Materials): Sky {
   row(860, 135, 7, 1.1, 48);
   group.add(ranges);
 
-  const flakes = kit.quality === 'low' ? 1800 : kit.quality === 'medium' ? 4500 : 8000;
+  const flakes = FLAKES.high;
   const rand = makeRng(9);
   const places = new Float32Array(flakes * 6);
   const tails = new Float32Array(flakes * 2);
@@ -174,6 +179,7 @@ export function buildSky(kit: Kit, m: Materials): Sky {
 
   return {
     group,
+    detail(quality) { g.setDrawRange(0, FLAKES[quality] * 2); },
     update(dt, time, camera, train, wind, storm) {
       skyUniforms.uStorm.value = Math.min(0.92, storm);
       skyUniforms.uTime.value = time;

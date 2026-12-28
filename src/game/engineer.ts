@@ -21,6 +21,8 @@ export interface Pose {
   blow: number;
   /** 1 as the lantern is thrown open, falling to 0. */
   flash: number;
+  /** How far the flash brightens the flame: none for a player who asked for less motion. */
+  glare: number;
   /** Fire in the lantern, 0 to 1. */
   fire: number;
   /** Wind across the player, -1 to 1 in the scene's x, and the train's own wind. */
@@ -214,7 +216,7 @@ export function buildEngineer(m: Materials): Engineer {
       // Out of the belt and up when it is thrown open, or held to the fire.
       const held = p.working === 'fire' ? 0.75 : 0;
       lantern.position.set(-0.3 + held * 0.1, 0.1 + raised * 1.15 + held * 0.45, 0.08 + raised * 0.12 + held * 0.62);
-      flame.emissiveIntensity = p.fire < 0.02 ? 0.1 : 1.4 + p.fire * 4.6 + p.flash * 9;
+      flame.emissiveIntensity = p.fire < 0.02 ? 0.1 : 1.4 + p.fire * 4.6 + p.glare * 9;
     },
   };
 }

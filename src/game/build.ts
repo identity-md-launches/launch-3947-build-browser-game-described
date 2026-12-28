@@ -36,6 +36,14 @@ export class Welder {
     return this.add(material, geometry, x, y, z, rx, ry, rz);
   }
 
+  /** A long box along z, laid in short lengths: one piece hundreds of metres long, seen edge on, breaks into stray bright points. */
+  beam(material: THREE.Material, w: number, h: number, x: number, y: number, z0: number, z1: number, metres: number): this {
+    const pieces = Math.ceil(Math.abs(z1 - z0) / 12);
+    const each = (z1 - z0) / pieces;
+    for (let i = 0; i < pieces; i += 1) this.box(material, w, h, Math.abs(each), x, y, z0 + each * (i + 0.5), metres);
+    return this;
+  }
+
   /** A round bar between two points. */
   bar(material: THREE.Material, radius: number, x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, sides = 6): this {
     const from = new THREE.Vector3(x0, y0, z0);
